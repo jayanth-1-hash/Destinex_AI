@@ -9,19 +9,21 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+_TMP_BASE = Path("/tmp") / "destinex_ai"
 
 
 class Config:
     """Central configuration for Travel Recommendation System."""
 
     SECRET_KEY: str = os.environ.get("SECRET_KEY", "dev-travel-companion-secret-change-in-prod")
-    TEMPLATES_AUTO_RELOAD: bool = True
+    TEMPLATES_AUTO_RELOAD: bool = not IS_VERCEL
     DATABASE_URL: str = os.environ.get(
         "DATABASE_URL",
-        f"sqlite:///{(BASE_DIR / 'database' / 'bharat_india_v2.db').as_posix()}",
+        f"sqlite:///{((_TMP_BASE / 'bharat_india_v2.db') if IS_VERCEL else (BASE_DIR / 'database' / 'bharat_india_v2.db')).as_posix()}",
     )
 
-    UPLOAD_FOLDER: Path = BASE_DIR / "static" / "uploads"
+    UPLOAD_FOLDER: Path = (_TMP_BASE / "uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
     DESTINATION_IMAGES_FOLDER: Path = BASE_DIR / "static" / "images" / "destinations"
     MAX_CONTENT_LENGTH: int = 10 * 1024 * 1024  # 10 MB upload cap
     ALLOWED_EXTENSIONS: set[str] = {"jpg", "jpeg", "png", "webp"}

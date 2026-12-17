@@ -10,10 +10,8 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
 
-import cv2
-import numpy as np
 import requests
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 from werkzeug.datastructures import FileStorage
 
 from config import Config
@@ -79,7 +77,7 @@ def _finalize_image_bytes(
     upload_folder: Path,
     extension_hint: str = ".jpg",
 ) -> tuple[ProcessedImageResult | None, str | None]:
-    """Verify image structure via Pillow & OpenCV, extract EXIF GPS, and save safely."""
+    """Verify image structure via Pillow, extract EXIF GPS, and save safely."""
     if not raw_bytes:
         return None, "Uploaded file is empty."
     if len(raw_bytes) > Config.MAX_CONTENT_LENGTH:
@@ -98,17 +96,18 @@ def _finalize_image_bytes(
     if width < 32 or height < 32:
         return None, "Image dimensions are too small for landmark analysis."
 
-    np_buf = np.array(normalized, dtype=np.uint8)
-    bgr = cv2.cvtColor(np_buf, cv2.COLOR_RGB2BGR)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    mean_brightness = float(gray.mean())
+    gray = normalized.convert("L")
+    laplacian = gray.filter(
+        ImageFilter.Kernel((3, 3), [0, 1, 0, 1, -4, 1, 0, 1, 0], scale=1, offset=128)
+    )
+    blur_score = float(ImageStat.Stat(laplacian).var[0])
+    mean_brightness = float(ImageStat.Stat(gray).mean[0])
 
     max_dim = 1280
     if max(width, height) > max_dim:
         scale = max_dim / max(width, height)
-        new_w, new_h = int(width * scale), int(height * scale)
-        bgr = cv2.resize(bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
+        normalized = normalized.resize((new_w, new_h), Image.Resampling.LANCZOS)
         width, height = new_w, new_h
 
     upload_folder.mkdir(parents=True, exist_ok=True)
@@ -116,7 +115,9 @@ def _finalize_image_bytes(
     filename = f"{uuid.uuid4().hex}{safe_ext}"
     dest_path = upload_folder / filename
 
-    if not cv2.imwrite(str(dest_path), bgr):
+    try:
+        normalized.save(dest_path, quality=90)
+    except OSError:
         return None, "Failed to write processed image to disk."
 
     notes = []

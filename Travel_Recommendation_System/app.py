@@ -18,6 +18,7 @@ from flask import (
     redirect,
     render_template,
     request,
+    send_from_directory,
     session,
     url_for,
 )
@@ -156,6 +157,11 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     upload_folder = Path(app.config["UPLOAD_FOLDER"])
     upload_folder.mkdir(parents=True, exist_ok=True)
+    default_static_uploads = Path(__file__).resolve().parent / "static" / "uploads"
+    if upload_folder.resolve() != default_static_uploads.resolve():
+        @app.route("/static/uploads/<path:filename>")
+        def uploaded_tmp_file(filename: str):
+            return send_from_directory(upload_folder, filename)
 
     db_url = app.config.get("DATABASE_URL", Config.DATABASE_URL)
     if db_url != Config.DATABASE_URL:
@@ -1164,8 +1170,9 @@ def _find_exclusive_free_port(candidates: list[int]) -> int:
     raise RuntimeError("No free exclusive local port found.")
 
 
+app = create_app()
+
 if __name__ == "__main__":
     chosen_port = _find_exclusive_free_port([5891, 5892, 5893, 5894, 5895, 8765, 8766])
-    application = create_app()
     print(f"Starting Destinex AI exclusively on http://127.0.0.1:{chosen_port}", flush=True)
-    application.run(debug=False, use_reloader=False, host="127.0.0.1", port=chosen_port)
+    app.run(debug=False, use_reloader=False, host="127.0.0.1", port=chosen_port)
