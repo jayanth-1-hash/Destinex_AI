@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from config import BASE_DIR
+from config import BASE_DIR, IS_VERCEL
 from database.models import (
     Destination,
     DestinationImage,
@@ -20,7 +20,6 @@ from database.models import (
     UserConnection,
 )
 from modules.authentication import register_user
-from modules.train_india_model import INDEX_FILE, build_india_top50_index
 from database.india_cluster_data import enrich_all_50_destinations
 
 
@@ -35,6 +34,8 @@ CATEGORY_THEMES = {
 
 def _generate_destination_artwork(filepath: Path, category: str, seed_idx: int) -> None:
     """Render clean, atmospheric minimalist travel card artwork locally."""
+    if IS_VERCEL:
+        return
     filepath.parent.mkdir(parents=True, exist_ok=True)
     bg, accent, dark = CATEGORY_THEMES.get(category, ((236, 239, 244), (51, 65, 85), (15, 23, 42)))
 
@@ -317,5 +318,11 @@ def seed_database(db: Session) -> None:
 
     db.commit()
     enrich_all_50_destinations(db)
-    if not INDEX_FILE.exists():
-        build_india_top50_index(db)
+    if not IS_VERCEL:
+        try:
+            from modules.train_india_model import INDEX_FILE, build_india_top50_index
+
+            if not INDEX_FILE.exists():
+                build_india_top50_index(db)
+        except ImportError:
+            pass
