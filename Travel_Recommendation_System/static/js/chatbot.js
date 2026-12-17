@@ -79,6 +79,11 @@ function initDestinexChatbot() {
   let recordedMime = "audio/webm";
   let audioCtx = null;
   let analyser = null;
+  let pcmChunks = [];
+  let pcmSampleRate = 16000;
+  let pcmSource = null;
+  let pcmProcessor = null;
+  let pcmMuteGain = null;
   let waveRafId = 0;
   let timerIntervalId = 0;
   let recordStartedAt = 0;
@@ -768,6 +773,32 @@ function initDestinexChatbot() {
       clearInterval(timerIntervalId);
       timerIntervalId = 0;
     }
+    if (pcmProcessor) {
+      try {
+        pcmProcessor.onaudioprocess = null;
+        pcmProcessor.disconnect();
+      } catch (_e) {
+        // Ignore cleanup errors
+      }
+      pcmProcessor = null;
+    }
+    if (pcmSource) {
+      try {
+        pcmSource.disconnect();
+      } catch (_e) {
+        // Ignore cleanup errors
+      }
+      pcmSource = null;
+    }
+    if (pcmMuteGain) {
+      try {
+        pcmMuteGain.disconnect();
+      } catch (_e) {
+        // Ignore cleanup errors
+      }
+      pcmMuteGain = null;
+    }
+    pcmChunks = [];
     if (mediaStream) {
       try {
         mediaStream.getTracks().forEach((t) => t.stop());
@@ -785,6 +816,70 @@ function initDestinexChatbot() {
       audioCtx = null;
       analyser = null;
     }
+  }
+
+  function encodeWavFromPcm(chunks, inputRate) {
+    if (!Array.isArray(chunks) || !chunks.length || !inputRate) return null;
+    let totalLen = 0;
+    for (const c of chunks) totalLen += c.length;
+    if (totalLen < inputRate * 0.2) return null;
+
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    let peak = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      for (let i = 0; i < c.length; i++) {
+        const abs = Math.abs(c[i]);
+        if (abs > peak) peak = abs;
+      }
+      offset += c.length;
+    }
+    // If PCM stream was completely silent (e.g., virtual/headless stream), let MediaRecorder handle it
+    if (peak < 0.0005) return null;
+
+    const targetRate = 16000;
+    let samples = merged;
+    if (inputRate !== targetRate) {
+      const ratio = inputRate / targetRate;
+      const outLen = Math.max(1, Math.floor(merged.length / ratio));
+      samples = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const i0 = Math.floor(srcIdx);
+        const i1 = Math.min(merged.length - 1, i0 + 1);
+        const frac = srcIdx - i0;
+        samples[i] = merged[i0] + (merged[i1] - merged[i0]) * frac;
+      }
+    }
+
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    const writeStr = (pos, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true); // PCM chunk size
+    view.setUint16(20, 1, true); // PCM format
+    view.setUint16(22, 1, true); // Mono
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+
+    let byteOffset = 44;
+    for (let i = 0; i < samples.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(byteOffset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+      byteOffset += 2;
+    }
+    return new Blob([buffer], { type: "audio/wav" });
   }
 
   function setVoiceUiMode(mode) {
@@ -881,7 +976,7 @@ function initDestinexChatbot() {
     return "";
   }
 
-  async function uploadAudioForTranscription(blob) {
+  async function uploadAudioForTranscription(blob, retried = false) {
     isTranscribing = true;
     setVoiceUiMode("transcribing");
     showError("");
@@ -897,7 +992,13 @@ function initDestinexChatbot() {
 
       const formData = new FormData();
       const baseMime = (blob.type || recordedMime || "audio/webm").split(";")[0].trim() || "audio/webm";
-      const ext = baseMime.includes("ogg") ? "ogg" : baseMime.includes("mp4") ? "m4a" : "webm";
+      const ext = baseMime.includes("wav")
+        ? "wav"
+        : baseMime.includes("ogg")
+          ? "ogg"
+          : baseMime.includes("mp4")
+            ? "m4a"
+            : "webm";
       formData.append("audio", blob, `voice_query.${ext}`);
       formData.append("language_hint", langSelect ? langSelect.value : "auto");
 
@@ -920,7 +1021,10 @@ function initDestinexChatbot() {
 
       if (res.status === 403 && data && data.code === "csrf_invalid") {
         historyLoaded = false;
-        await ensureSessionLoaded();
+        const refreshed = await ensureSessionLoaded();
+        if (!retried && refreshed && csrfToken) {
+          return await uploadAudioForTranscription(blob, true);
+        }
         showError("Chat security token refreshed. Please record again.");
         return;
       }
@@ -987,6 +1091,7 @@ function initDestinexChatbot() {
     }
 
     audioChunks = [];
+    pcmChunks = [];
     cancelRecordingRequested = false;
     isRecording = true;
     recordStartedAt = Date.now();
@@ -997,14 +1102,34 @@ function initDestinexChatbot() {
       const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
       if (AudioCtxClass) {
         audioCtx = new AudioCtxClass();
-        const source = audioCtx.createMediaStreamSource(mediaStream);
+        if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+          await audioCtx.resume();
+        }
+        pcmSampleRate = audioCtx.sampleRate || 16000;
+        pcmSource = audioCtx.createMediaStreamSource(mediaStream);
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 64;
-        source.connect(analyser);
+        pcmSource.connect(analyser);
+
+        if (typeof audioCtx.createScriptProcessor === "function") {
+          pcmProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
+          pcmMuteGain = audioCtx.createGain();
+          pcmMuteGain.gain.value = 0;
+          pcmProcessor.onaudioprocess = (ev) => {
+            if (!isRecording) return;
+            const ch = ev.inputBuffer.getChannelData(0);
+            if (ch && ch.length) {
+              pcmChunks.push(new Float32Array(ch));
+            }
+          };
+          pcmSource.connect(pcmProcessor);
+          pcmProcessor.connect(pcmMuteGain);
+          pcmMuteGain.connect(audioCtx.destination);
+        }
         startWaveformDrawing();
       }
     } catch (_e) {
-      // Progressive enhancement only
+      // Progressive enhancement only; MediaRecorder remains active
     }
 
     mediaRecorder.addEventListener("dataavailable", (e) => {
@@ -1016,6 +1141,8 @@ function initDestinexChatbot() {
     mediaRecorder.addEventListener("stop", async () => {
       const wasCancelled = cancelRecordingRequested;
       const chunksCopy = audioChunks.slice();
+      const pcmCopy = pcmChunks.slice();
+      const rateCopy = pcmSampleRate;
       const mimeCopy = recordedMime;
       isRecording = false;
       audioChunks = [];
@@ -1027,7 +1154,8 @@ function initDestinexChatbot() {
         return;
       }
 
-      const audioBlob = new Blob(chunksCopy, { type: mimeCopy || "audio/webm" });
+      const wavBlob = encodeWavFromPcm(pcmCopy, rateCopy);
+      const audioBlob = wavBlob || new Blob(chunksCopy, { type: mimeCopy || "audio/webm" });
       if (audioBlob.size < 128) {
         setVoiceUiMode("idle");
         showError("Recording was too short. Please speak clearly before stopping.");
@@ -1036,7 +1164,7 @@ function initDestinexChatbot() {
       await uploadAudioForTranscription(audioBlob);
     });
 
-    mediaRecorder.start(200);
+    mediaRecorder.start();
     timerIntervalId = setInterval(() => {
       const elapsed = (Date.now() - recordStartedAt) / 1000;
       if (voiceTimer) voiceTimer.textContent = formatDuration(elapsed);
