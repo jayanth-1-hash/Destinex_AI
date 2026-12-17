@@ -20,6 +20,7 @@ from database.models import (
     UserConnection,
 )
 from modules.authentication import register_user
+from modules.destination_photo_manifest import DESTINATION_PHOTO_URLS
 from database.india_cluster_data import enrich_all_50_destinations
 
 
@@ -217,7 +218,7 @@ def seed_database(db: Session) -> None:
     hub_map: dict[str, Destination] = {}
     for idx, (key, name, state, region, category, desc, lat, lon, season, rating) in enumerate(hubs_spec, start=1):
         jpg_path = dest_dir / f"{key}.jpg"
-        if jpg_path.exists():
+        if jpg_path.exists() or key in DESTINATION_PHOTO_URLS:
             img_rel = f"/static/images/destinations/{key}.jpg"
         else:
             img_rel = f"/static/images/destinations/{key}.png"
@@ -264,7 +265,7 @@ def seed_database(db: Session) -> None:
 
     for idx, (hub_key, key, name, state, region, category, desc, lat, lon, season, rating) in enumerate(subplaces_spec, start=42):
         jpg_path = dest_dir / f"{key}.jpg"
-        if jpg_path.exists():
+        if jpg_path.exists() or key in DESTINATION_PHOTO_URLS:
             img_rel = f"/static/images/destinations/{key}.jpg"
         else:
             img_rel = f"/static/images/destinations/{key}.png"
