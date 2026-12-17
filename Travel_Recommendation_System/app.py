@@ -11,6 +11,7 @@ from typing import Any
 
 from flask import (
     Flask,
+    Response,
     abort,
     flash,
     g,
@@ -22,9 +23,10 @@ from flask import (
     session,
     url_for,
 )
+import requests
 from sqlalchemy import func, select
 
-from config import Config
+from config import BASE_DIR, Config
 from database.db_connection import SessionFactory, build_engine, get_db_session, init_db
 from database.models import (
     Destination,
@@ -55,6 +57,7 @@ from modules.authentication import (
     update_user_preferences,
     validate_admin_csrf,
 )
+from modules.destination_photo_manifest import DESTINATION_PHOTO_URLS
 from modules.image_processing import validate_and_fetch_image_url, validate_and_save_upload
 from modules.place_enrichment import fetch_enriched_transportation
 from modules.recommendation import compute_recommendations, get_destination_details
@@ -162,6 +165,61 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         @app.route("/static/uploads/<path:filename>")
         def uploaded_tmp_file(filename: str):
             return send_from_directory(upload_folder, filename)
+
+    dest_images_folder = Path(app.config.get("DESTINATION_IMAGES_FOLDER", Config.DESTINATION_IMAGES_FOLDER))
+    tmp_dest_cache_dir = upload_folder.parent / "destination_photos"
+    tmp_dest_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    @app.route("/static/images/destinations/<path:filename>")
+    def destination_photo_asset(filename: str):
+        safe_name = Path(filename).name
+        if not safe_name or safe_name != filename or ".." in filename:
+            abort(404)
+        local_file = dest_images_folder / safe_name
+        if local_file.is_file():
+            return send_from_directory(dest_images_folder, safe_name, max_age=86400)
+
+        stem = Path(safe_name).stem
+        cached_file = tmp_dest_cache_dir / f"{stem}.jpg"
+        if cached_file.is_file():
+            return send_from_directory(tmp_dest_cache_dir, f"{stem}.jpg", max_age=86400)
+
+        remote_url = DESTINATION_PHOTO_URLS.get(stem)
+        if not remote_url:
+            abort(404)
+
+        try:
+            resp = requests.get(
+                remote_url,
+                headers={"User-Agent": "DestinexAI/1.0 (https://github.com/jayanth-1-hash/Destinex_AI)"},
+                timeout=8,
+            )
+            ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if resp.status_code == 200 and len(resp.content) > 1000 and ctype.startswith("image/"):
+                try:
+                    cached_file.write_bytes(resp.content)
+                except OSError:
+                    pass
+                return Response(
+                    resp.content,
+                    mimetype=ctype or "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400, s-maxage=86400"},
+                )
+        except requests.RequestException:
+            pass
+        return redirect(remote_url, code=302)
+
+    @app.route("/static/favicon.ico")
+    def static_favicon_fallback():
+        ico_path = BASE_DIR / "static" / "favicon.ico"
+        if ico_path.is_file():
+            return send_from_directory(BASE_DIR / "static", "favicon.ico", max_age=86400)
+        png_path = BASE_DIR / "static" / "brand" / "destinex-mark-32.png"
+        if png_path.is_file():
+            return send_from_directory(
+                BASE_DIR / "static" / "brand", "destinex-mark-32.png", mimetype="image/png", max_age=86400
+            )
+        abort(404)
 
     db_url = app.config.get("DATABASE_URL", Config.DATABASE_URL)
     if db_url != Config.DATABASE_URL:
@@ -1017,6 +1075,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 app.config.get("SARVAM_STT_TIMEOUT_SECONDS", Config.SARVAM_STT_TIMEOUT_SECONDS)
             ),
             max_bytes=max_bytes,
+            original_filename=audio_file.filename or "",
         )
 
         if not result.ok:
