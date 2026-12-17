@@ -138,6 +138,8 @@ _TTS_CODEC_MIME_MAP: dict[str, str] = {
 
 ALLOWED_AUDIO_MIME_TYPES: dict[str, str] = {
     "audio/webm": "recording.webm",
+    "video/webm": "recording.webm",
+    "audio/x-webm": "recording.webm",
     "audio/ogg": "recording.ogg",
     "audio/wav": "recording.wav",
     "audio/wave": "recording.wav",
@@ -149,6 +151,19 @@ ALLOWED_AUDIO_MIME_TYPES: dict[str, str] = {
     "audio/x-m4a": "recording.m4a",
     "audio/aac": "recording.aac",
     "audio/flac": "recording.flac",
+}
+
+_AUDIO_EXT_MIME_MAP: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".wave": "audio/wav",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
 }
 
 # Approved static navigation registry derived directly from existing routes in app.py.
@@ -898,6 +913,7 @@ def transcribe_audio_with_sarvam(
     stt_mode: str = "codemix",
     timeout_seconds: float = 25.0,
     max_bytes: int = 5 * 1024 * 1024,
+    original_filename: str = "",
 ) -> SpeechTranscribeResult:
     """Send in-memory recorded audio to Sarvam AI Speech-to-Text API without storing on disk."""
     if not api_key:
@@ -910,6 +926,9 @@ def transcribe_audio_with_sarvam(
         )
 
     base_mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if base_mime in {"", "application/octet-stream"} and original_filename:
+        ext = ("." + original_filename.rsplit(".", 1)[-1].lower()) if "." in original_filename else ""
+        base_mime = _AUDIO_EXT_MIME_MAP.get(ext, base_mime)
     if base_mime not in ALLOWED_AUDIO_MIME_TYPES:
         return SpeechTranscribeResult(
             ok=False,
@@ -999,7 +1018,18 @@ def transcribe_audio_with_sarvam(
             model=stt_model,
         )
     if resp.status_code >= 400:
-        logger.warning("Sarvam STT returned HTTP %s", resp.status_code)
+        err_detail = ""
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict):
+                    err_detail = str(err_obj.get("message") or err_obj.get("code") or "")[:160]
+                elif isinstance(err_obj, str):
+                    err_detail = err_obj[:160]
+        except Exception:
+            err_detail = ""
+        logger.warning("Sarvam STT returned HTTP %s (%s)", resp.status_code, err_detail or "no detail")
         return SpeechTranscribeResult(
             ok=False,
             http_status=502,
