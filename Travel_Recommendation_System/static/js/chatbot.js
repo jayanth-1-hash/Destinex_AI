@@ -1444,7 +1444,15 @@ function initDestinexChatbot() {
     });
   });
 
-  if (sessionStorage.getItem(STATE_KEY) === "1") {
+  const isAuthPage =
+    document.body.classList.contains("login") ||
+    document.body.classList.contains("register") ||
+    document.body.classList.contains("admin_login") ||
+    /^\/(login|register|admin\/login)\/?$/.test(window.location.pathname);
+
+  if (isAuthPage) {
+    closePanel();
+  } else if (sessionStorage.getItem(STATE_KEY) === "1") {
     openPanel();
   }
 }
