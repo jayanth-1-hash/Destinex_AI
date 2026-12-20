@@ -12,7 +12,7 @@ from typing import Any
 import requests
 from requests.adapters import HTTPAdapter
 
-from modules.geolocation import haversine_km
+from modules.geolocation import haversine_km, validate_coordinates
 
 HTTP_HEADERS = {"User-Agent": "BharatLensTravelResearch/3.1 (enrichment-layer)"}
 
@@ -43,6 +43,18 @@ _EXCLUDED_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _ISLAND_HINT_RE = re.compile(r"\b(island|islet|isle|liberty island|ellis island|alcatraz|elephanta|havelock|swaraj dweep)\b", re.IGNORECASE)
+_VILLAGE_OR_ADMIN_RE = re.compile(
+    r"\b(is a village in|is a small village in|is a census town in|is a mandal in|is a tehsil in|is a taluka in|gram panchayat in)\b",
+    re.IGNORECASE,
+)
+_VISIT_WHITELIST_RE = re.compile(
+    r"\b(temple|fort|palace|beach|waterfall|falls|lake|park|sanctuary|wildlife|museum|monument|memorial|cave|caves|dam|garden|church|cathedral|mosque|shrine|monastery|heritage|lighthouse|island|observatory|viewpoint)\b",
+    re.IGNORECASE,
+)
+_NON_HOTEL_RE = re.compile(
+    r"\b(tiffin|canteen|mess|boys hostel|girls hostel|ladies hostel|student hostel|dormitory|pg accommodation|temple street|main road)\b",
+    re.IGNORECASE,
+)
 
 
 def _get_session() -> requests.Session:
@@ -117,11 +129,15 @@ def _is_visitable_attraction(title: str, extract: str, wd_desc: str = "") -> boo
     low_title = title.lower()
     if any(bad in low_title for bad in ("list of ", "index of ", "category:", "disambiguation")):
         return False
-    # Exclude pure rivers/bays/channels unless park/island/bridge/waterfront attraction
+    # Exclude pure rivers/bays/channels or plain administrative villages unless tourism-related
     low_wd = (wd_desc or "").lower()
     if any(geo in low_wd for geo in ("river in", "strait in", "channel in", "neighborhood in", "borough of")) and not any(
         ok in low_title for ok in ("park", "island", "bridge", "pier", "promenade", "waterfront", "beach")
     ):
+        return False
+    if extract and _VILLAGE_OR_ADMIN_RE.search(extract) and not _VISIT_WHITELIST_RE.search(f"{title} {extract}"):
+        return False
+    if "village in" in low_wd and not _VISIT_WHITELIST_RE.search(f"{title} {extract}"):
         return False
     return True
 
@@ -176,26 +192,29 @@ def _fetch_wikidata_batch(qids: list[str], timeout_s: float = 3.5) -> dict[str, 
     return out
 
 
-def fetch_enriched_attractions(
+def _fetch_attractions_with_status(
     place_name: str,
     lat: float,
     lon: float,
     limit: int = 6,
-) -> list[dict[str, Any]]:
-    """Discover genuine nearby visitable attractions with authentic images, descriptions, and categories."""
-    if abs(lat) < 1e-5 and abs(lon) < 1e-5:
-        return []
+) -> tuple[list[dict[str, Any]], str]:
+    """Discover genuine nearby visitable attractions and report retrieval status."""
+    valid = validate_coordinates(lat, lon)
+    if not valid:
+        return [], "no_coords"
+    lat, lon = valid
 
-    cache_key = f"attr:{lat:.3f},{lon:.3f}:{_norm(place_name)}"
+    cache_key = f"attr_v2:{lat:.3f},{lon:.3f}:{_norm(place_name)}"
     hit, cached = _cache_get(cache_key)
     if hit:
-        return cached
+        return cached, ("ok" if cached else "empty")
 
     self_norm = _norm(place_name)
     candidates: list[dict[str, Any]] = []
     seen_norms: set[str] = set()
+    wiki_failed = False
 
-    def _query_wiki_batch(radius_m: int) -> dict[str, Any]:
+    def _query_wiki_batch(radius_m: int) -> tuple[dict[str, Any], bool]:
         try:
             r = _get_session().get(
                 "https://en.wikipedia.org/w/api.php",
@@ -214,17 +233,17 @@ def fetch_enriched_attractions(
                     "explaintext": 1,
                     "format": "json",
                 },
-                timeout=6.0,
+                timeout=5.5,
             )
             if r.status_code == 200:
-                return (r.json().get("query") or {}).get("pages") or {}
+                return ((r.json().get("query") or {}).get("pages") or {}), False
+            return {}, True
         except Exception:
-            pass
-        return {}
+            return {}, True
 
-    pages = _query_wiki_batch(10000)
-    if not pages:
-        pages = _query_wiki_batch(10000)
+    pages, wiki_failed = _query_wiki_batch(10000)
+    if wiki_failed:
+        pages, wiki_failed = _query_wiki_batch(10000)
 
     qids = [
         str((p.get("pageprops") or {}).get("wikibase_item") or "")
@@ -243,10 +262,12 @@ def fetch_enriched_attractions(
         coords_list = page.get("coordinates") or []
         if not coords_list:
             continue
-        p_lat = float(coords_list[0].get("lat", 0.0))
-        p_lon = float(coords_list[0].get("lon", 0.0))
+        p_coords = validate_coordinates(coords_list[0].get("lat"), coords_list[0].get("lon"))
+        if not p_coords:
+            continue
+        p_lat, p_lon = p_coords
         dist = haversine_km(lat, lon, p_lat, p_lon)
-        if dist < 0.08:  # Duplicate of primary landmark
+        if dist < 0.08:
             continue
 
         extract = str(page.get("extract") or "").strip()
@@ -256,7 +277,6 @@ def fetch_enriched_attractions(
         if not _is_visitable_attraction(title, extract, wd_desc):
             continue
 
-        # Deduplicate by normalized name or near-identical coordinates (< 120m)
         if t_norm in seen_norms or any(haversine_km(p_lat, p_lon, c["latitude"], c["longitude"]) < 0.12 for c in candidates):
             continue
 
@@ -285,11 +305,202 @@ def fetch_enriched_attractions(
             }
         )
 
+    # Expand to regional Wikidata/Photon sights within 35 km when local Wikipedia < 3
+    extra_failed = False
+    if len(candidates) < 3:
+        wd_sights, wd_err = _fetch_wikidata_attractions(lat, lon, radius_km=35)
+        extra_failed = wd_err
+        for item in wd_sights:
+            t_norm = _norm(item["name"])
+            if not t_norm or t_norm in seen_norms or (self_norm and (self_norm in t_norm or t_norm in self_norm)):
+                continue
+            if item["distance_km"] < 0.08:
+                continue
+            if any(haversine_km(item["latitude"], item["longitude"], c["latitude"], c["longitude"]) < 0.12 for c in candidates):
+                continue
+            seen_norms.add(t_norm)
+            candidates.append(item)
+
+        if len(candidates) < 3:
+            ph_attr, ph_err = _photon_poi_query("attraction", lat, lon, max_km=28.0, osm_tag="tourism:attraction", limit=8)
+            extra_failed = extra_failed and ph_err
+            for row in ph_attr:
+                t_norm = _norm(row["name"])
+                if not t_norm or t_norm in seen_norms or (self_norm and (self_norm in t_norm or t_norm in self_norm)):
+                    continue
+                if row["distance_km"] < 0.08 or not _is_visitable_attraction(row["name"], "", ""):
+                    continue
+                if any(haversine_km(row["lat"], row["lon"], c["latitude"], c["longitude"]) < 0.12 for c in candidates):
+                    continue
+                seen_norms.add(t_norm)
+                addr_or_dist = row["address"] or f"{row['distance_km']} km away"
+                candidates.append(
+                    {
+                        "name": row["name"],
+                        "category": _classify_attraction_category(row["name"], "", "", row.get("osm_value") or ""),
+                        "description": f"Verified landmark near {place_name} ({addr_or_dist}).",
+                        "distance_km": row["distance_km"],
+                        "latitude": row["lat"],
+                        "longitude": row["lon"],
+                        "image_url": "",
+                        "image_credit": "",
+                        "official_url": "",
+                        "wiki_url": "",
+                        "rating": None,
+                        "review_count": None,
+                        "opening_hours": None,
+                        "entry_fee": None,
+                        "source": "OpenStreetMap Photon",
+                    }
+                )
+
     candidates.sort(key=lambda c: (0 if c["image_url"] else 1, c["distance_km"]))
     result = candidates[:limit]
     if result:
         _cache_set(cache_key, result)
-    return result
+        return result, "ok"
+    if wiki_failed or extra_failed:
+        return [], "unavailable"
+    _cache_set(cache_key, [])
+    return [], "empty"
+
+
+def _fetch_wikidata_attractions(lat: float, lon: float, radius_km: int = 35) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch regional tourist attractions/temples/monuments/parks from Wikidata SPARQL."""
+    headers = {**HTTP_HEADERS, "Accept": "application/sparql-results+json"}
+    query = f"""
+SELECT DISTINCT ?item ?itemLabel ?itemDescription ?coord ?image ?website WHERE {{
+  SERVICE wikibase:around {{
+    ?item wdt:P625 ?coord .
+    bd:serviceParam wikibase:center "Point({lon} {lat})"^^geo:wktLiteral .
+    bd:serviceParam wikibase:radius "{radius_km}" .
+  }}
+  VALUES ?type {{ wd:Q570116 wd:Q839954 wd:Q44613 wd:Q33506 wd:Q22698 wd:Q23413 wd:Q34038 wd:Q40080 wd:Q811979 }}
+  ?item wdt:P31 ?type .
+  OPTIONAL {{ ?item wdt:P18 ?image . }}
+  OPTIONAL {{ ?item wdt:P856 ?website . }}
+  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+}} LIMIT 24
+"""
+    items: list[dict[str, Any]] = []
+    failed = False
+    try:
+        r = _get_session().get(
+            "https://query.wikidata.org/sparql",
+            params={"query": query, "format": "json"},
+            headers=headers,
+            timeout=5.5,
+        )
+        if r.status_code != 200:
+            return [], True
+        for b in (r.json().get("results") or {}).get("bindings") or []:
+            lbl = str((b.get("itemLabel") or {}).get("value") or "").strip()
+            if not lbl or (lbl.startswith("Q") and lbl[1:].isdigit()):
+                continue
+            desc = str((b.get("itemDescription") or {}).get("value") or "").strip()
+            if not _is_visitable_attraction(lbl, "", desc):
+                continue
+            p_lat, p_lon = _parse_wkt_point(str((b.get("coord") or {}).get("value") or ""))
+            p_coords = validate_coordinates(p_lat, p_lon)
+            if not p_coords:
+                continue
+            dist = haversine_km(lat, lon, p_coords[0], p_coords[1])
+            img = _normalize_commons_url(str((b.get("image") or {}).get("value") or ""))
+            if img and not _is_valid_image_url(img):
+                img = ""
+            web = str((b.get("website") or {}).get("value") or "").strip()
+            items.append(
+                {
+                    "name": lbl,
+                    "category": _classify_attraction_category(lbl, "", desc),
+                    "description": _truncate_sentence(desc or f"Regional landmark ({round(dist, 1)} km away)."),
+                    "distance_km": round(dist, 1),
+                    "latitude": p_coords[0],
+                    "longitude": p_coords[1],
+                    "image_url": img,
+                    "image_credit": "Wikimedia Commons" if img else "",
+                    "official_url": web if web.startswith(("http://", "https://")) else "",
+                    "wiki_url": str((b.get("item") or {}).get("value") or ""),
+                    "rating": None,
+                    "review_count": None,
+                    "opening_hours": None,
+                    "entry_fee": None,
+                    "source": "Wikidata",
+                }
+            )
+    except Exception:
+        failed = True
+    items.sort(key=lambda x: x["distance_km"])
+    return items, failed
+
+
+def _photon_poi_query(
+    query: str,
+    lat: float,
+    lon: float,
+    max_km: float,
+    osm_tag: str | None = None,
+    limit: int = 8,
+    timeout_s: float = 4.0,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Query Komoot Photon API around (lat, lon) with distance filtering."""
+    params: dict[str, Any] = {"q": query, "lat": lat, "lon": lon, "limit": limit}
+    if osm_tag:
+        params["osm_tag"] = osm_tag
+    items: list[dict[str, Any]] = []
+    try:
+        r = _get_session().get("https://photon.komoot.io/api/", params=params, timeout=timeout_s)
+        if r.status_code != 200:
+            return [], True
+        for feat in r.json().get("features") or []:
+            props = feat.get("properties") or {}
+            coords = (feat.get("geometry") or {}).get("coordinates") or []
+            if len(coords) < 2:
+                continue
+            valid = validate_coordinates(coords[1], coords[0])
+            if not valid:
+                continue
+            p_name = str(props.get("name") or "").strip()
+            if not p_name:
+                continue
+            dist = haversine_km(lat, lon, valid[0], valid[1])
+            if dist > max_km:
+                continue
+            addr_parts = [
+                props.get("housenumber"),
+                props.get("street"),
+                props.get("district"),
+                props.get("city") or props.get("town") or props.get("village"),
+                props.get("state"),
+            ]
+            items.append(
+                {
+                    "name": p_name,
+                    "lat": valid[0],
+                    "lon": valid[1],
+                    "distance_km": round(dist, 1),
+                    "address": ", ".join(str(x).strip() for x in addr_parts if x and str(x).strip()),
+                    "city": str(props.get("city") or props.get("town") or props.get("state") or "").strip(),
+                    "osm_key": str(props.get("osm_key") or ""),
+                    "osm_value": str(props.get("osm_value") or ""),
+                    "extratags": {},
+                }
+            )
+    except Exception:
+        return [], True
+    items.sort(key=lambda x: x["distance_km"])
+    return items, False
+
+
+def fetch_enriched_attractions(
+    place_name: str,
+    lat: float,
+    lon: float,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Discover genuine nearby visitable attractions with authentic images, descriptions, and categories."""
+    items, _ = _fetch_attractions_with_status(place_name, lat, lon, limit=limit)
+    return items
 
 
 def _parse_wkt_point(wkt: str) -> tuple[float | None, float | None]:
@@ -628,33 +839,46 @@ def _fetch_google_place_hotel_details(name: str, lat: float, lon: float, api_key
     return details
 
 
-def fetch_enriched_hotels(
+def _fetch_hotels_with_status(
     city: str,
     lat: float,
     lon: float,
     limit: int = 6,
-) -> list[dict[str, Any]]:
-    """Retrieve nearby hotels sorted strictly by distance with honest rating/review/image verification."""
-    if abs(lat) < 1e-5 and abs(lon) < 1e-5:
-        return []
+) -> tuple[list[dict[str, Any]], str]:
+    """Retrieve nearby hotels sorted strictly by distance and report retrieval status."""
+    valid = validate_coordinates(lat, lon)
+    if not valid:
+        return [], "no_coords"
+    lat, lon = valid
 
-    cache_key = f"hotels:{lat:.3f},{lon:.3f}:{_norm(city)}"
+    cache_key = f"hotels_v2:{lat:.3f},{lon:.3f}:{_norm(city)}"
     hit, cached = _cache_get(cache_key)
     if hit:
-        return cached
+        return cached, ("ok" if cached else "empty")
 
     raw_items: list[dict[str, Any]] = []
     wd_buckets = _wikidata_poi_fetch(lat, lon)
     raw_items.extend(wd_buckets.get("hotel", []))
 
+    hotel_osm_values = {"hotel", "resort", "guest_house", "motel"}
     for deg_rad, max_km in ((0.08, 9.0), (0.22, 24.0), (0.38, 42.0)):
         nom_hotels = _nominatim_viewbox_query("hotel", lat, lon, deg_rad, max_km, limit=12)
         nom_resorts = _nominatim_viewbox_query("resort", lat, lon, deg_rad, max_km, limit=6) if len(nom_hotels) < 4 else []
         for row in nom_hotels + nom_resorts:
-            if row.get("osm_key") in {"tourism", "wikidata"} or row.get("osm_value") in {"hotel", "resort", "guest_house", "motel", "hostel"}:
-                raw_items.append(row)
+            if row.get("osm_key") == "wikidata" or (
+                row.get("osm_key") == "tourism" and row.get("osm_value") in hotel_osm_values
+            ):
+                if not _NON_HOTEL_RE.search(row["name"]):
+                    raw_items.append(row)
         if len(raw_items) >= limit:
             break
+
+    photon_err = False
+    if len(raw_items) < 3:
+        ph_hotels, photon_err = _photon_poi_query("hotel", lat, lon, max_km=30.0, osm_tag="tourism:hotel", limit=10)
+        for row in ph_hotels:
+            if row.get("osm_value") in hotel_osm_values and not _NON_HOTEL_RE.search(row["name"]):
+                raw_items.append(row)
 
     google_places_key = os.environ.get("GOOGLE_PLACES_API_KEY", "").strip()
 
@@ -662,7 +886,7 @@ def fetch_enriched_hotels(
     seen: set[str] = set()
     for item in sorted(raw_items, key=lambda x: x["distance_km"]):
         nm = _norm(item["name"])
-        if not nm or nm in seen or _EVENT_OR_UNVISITABLE_RE.search(item["name"]):
+        if not nm or nm in seen or _EVENT_OR_UNVISITABLE_RE.search(item["name"]) or _NON_HOTEL_RE.search(item["name"]):
             continue
         if any(haversine_km(item["lat"], item["lon"], d["lat"], d["lon"]) < 0.08 and _norm(d["name"]) == nm for d in deduped):
             continue
@@ -706,7 +930,7 @@ def fetch_enriched_hotels(
                 "image_credit": item.get("image_credit") or "",
                 "lat": item["lat"],
                 "lon": item["lon"],
-                "source": "Wikidata" if item.get("osm_key") == "wikidata" else "OpenStreetMap Nominatim",
+                "source": "Wikidata" if item.get("osm_key") == "wikidata" else "OpenStreetMap",
             }
         )
         if len(deduped) >= limit:
@@ -741,7 +965,21 @@ def fetch_enriched_hotels(
 
     if deduped:
         _cache_set(cache_key, deduped)
-    return deduped
+        return deduped, "ok"
+    if photon_err:
+        return [], "unavailable"
+    return [], "empty"
+
+
+def fetch_enriched_hotels(
+    city: str,
+    lat: float,
+    lon: float,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Retrieve nearby hotels sorted strictly by distance with honest rating/review/image verification."""
+    items, _ = _fetch_hotels_with_status(city, lat, lon, limit=limit)
+    return items
 
 
 def _dedup_transport(items: list[dict[str, Any]], max_items: int = 4) -> list[dict[str, Any]]:
@@ -760,14 +998,14 @@ def _dedup_transport(items: list[dict[str, Any]], max_items: int = 4) -> list[di
     return out
 
 
-def fetch_enriched_transportation(
+def _fetch_transportation_with_status(
     place_name: str,
     city: str,
     lat: float,
     lon: float,
     description: str = "",
-) -> dict[str, Any]:
-    """Category-based adaptive transportation discovery (bus stops/stations, taxi, rail, metro, ferry, airports)."""
+) -> tuple[dict[str, Any], str]:
+    """Category-based adaptive transportation discovery with Photon fallback and status tracking."""
     empty: dict[str, Any] = {
         "is_island": False,
         "bus": [],
@@ -777,14 +1015,16 @@ def fetch_enriched_transportation(
         "air": [],
         "categories": [],
     }
-    if abs(lat) < 1e-5 and abs(lon) < 1e-5:
-        return empty
+    valid = validate_coordinates(lat, lon)
+    if not valid:
+        return empty, "no_coords"
+    lat, lon = valid
 
     is_island = bool(_ISLAND_HINT_RE.search(f"{place_name} {city} {description}"))
-    cache_key = f"trans:{lat:.3f},{lon:.3f}:{int(is_island)}"
+    cache_key = f"trans_v2:{lat:.3f},{lon:.3f}:{int(is_island)}"
     hit, cached = _cache_get(cache_key)
     if hit:
-        return cached
+        return cached, ("ok" if cached.get("categories") else "empty")
 
     dist_note = "straight-line (water crossing required)" if is_island else "straight-line"
     wd = _wikidata_poi_fetch(lat, lon)
@@ -806,14 +1046,23 @@ def fetch_enriched_transportation(
             "hours": str(tags.get("opening_hours") or "").strip() or None,
         }
 
-    # Combine Wikidata + polite serialized Nominatim bounded queries per category (strict OSM tag validation)
-    nom_bus_raw = _nominatim_viewbox_query("bus stop", lat, lon, 0.08, 10.0, limit=10)
-    if len(nom_bus_raw) < 2:
-        nom_bus_raw.extend(_nominatim_viewbox_query("bus station", lat, lon, 0.18, 22.0, limit=8))
-    nom_taxi_raw = _nominatim_viewbox_query("taxi stand", lat, lon, 0.08, 10.0, limit=5)
+    # Fetch Photon & Nominatim concurrently to slash latency
+    with ThreadPoolExecutor(max_workers=3) as tpool:
+        ph_bus_f = tpool.submit(_photon_poi_query, "bus", lat, lon, 15.0, "amenity:bus_station", 8)
+        ph_rail_f = tpool.submit(_photon_poi_query, "station", lat, lon, 45.0, "railway:station", 8)
+        ph_air_f = tpool.submit(_photon_poi_query, "airport", lat, lon, 100.0, "aeroway:aerodrome", 5)
+
+        nom_bus_raw = _nominatim_viewbox_query("bus stop", lat, lon, 0.08, 10.0, limit=10)
+        if len(nom_bus_raw) < 2:
+            nom_bus_raw.extend(_nominatim_viewbox_query("bus station", lat, lon, 0.18, 22.0, limit=8))
+        nom_taxi_raw = _nominatim_viewbox_query("taxi stand", lat, lon, 0.08, 10.0, limit=5)
+
+        ph_bus, err_bus = ph_bus_f.result()
+        ph_rail, err_rail = ph_rail_f.result()
+        ph_air, err_air = ph_air_f.result()
 
     nom_bus = [
-        r for r in nom_bus_raw + nom_taxi_raw
+        r for r in nom_bus_raw + nom_taxi_raw + ph_bus
         if r.get("osm_value") in {"bus_stop", "bus_station", "taxi", "platform"}
         and not re.match(r"^(NH|SH|AH)\d+", r["name"], re.IGNORECASE)
     ]
@@ -822,7 +1071,7 @@ def fetch_enriched_transportation(
     if len(nom_rail_raw) < 2 and len(wd.get("rail", [])) < 2:
         nom_rail_raw.extend(_nominatim_viewbox_query("railway station", lat, lon, 0.45, 50.0, limit=8))
     nom_rail = [
-        r for r in nom_rail_raw
+        r for r in nom_rail_raw + ph_rail
         if r.get("osm_key") == "railway" or r.get("osm_value") in {"station", "halt", "train_station"}
     ]
 
@@ -857,7 +1106,7 @@ def fetch_enriched_transportation(
     air_candidates = list(wd.get("air", []))
     if not air_candidates:
         air_candidates = [
-            r for r in _nominatim_viewbox_query("airport", lat, lon, 0.70, 85.0, limit=6)
+            r for r in (_nominatim_viewbox_query("airport", lat, lon, 0.70, 95.0, limit=6) + ph_air)
             if r.get("osm_key") == "aeroway" or r.get("osm_value") in {"aerodrome", "airport"}
         ]
     air_filtered = [
@@ -867,7 +1116,6 @@ def fetch_enriched_transportation(
     ] or [_finalize_item(a, "Airport") for a in air_candidates[:2]]
     air_list = _dedup_transport(air_filtered, max_items=3)
 
-    # Build ordered display categories (prioritize Ferry Terminals first for islands!)
     cat_specs = [
         ("ferry", "Nearby Ferry Terminals", ferry_list),
         ("bus", "Nearby Bus Stops, Stations & Taxis", bus_list),
@@ -884,7 +1132,6 @@ def fetch_enriched_transportation(
             ("air", "Nearby Airports", air_list),
         ]
 
-    # Only include relevant / populated categories (for non-island, omit ferry if distant/irrelevant unless close <= 10 km)
     categories: list[dict[str, Any]] = []
     for key, heading, items in cat_specs:
         if not items:
@@ -904,6 +1151,21 @@ def fetch_enriched_transportation(
     }
     if categories:
         _cache_set(cache_key, result)
+        return result, "ok"
+    if err_bus and err_rail and err_air:
+        return result, "unavailable"
+    return result, "empty"
+
+
+def fetch_enriched_transportation(
+    place_name: str,
+    city: str,
+    lat: float,
+    lon: float,
+    description: str = "",
+) -> dict[str, Any]:
+    """Category-based adaptive transportation discovery (bus stops/stations, taxi, rail, metro, ferry, airports)."""
+    result, _ = _fetch_transportation_with_status(place_name, city, lat, lon, description=description)
     return result
 
 
@@ -917,17 +1179,33 @@ def enrich_location_bundle(
     include_hotels: bool = True,
     include_transport: bool = True,
 ) -> dict[str, Any]:
-    """Run attraction, hotel, and categorized transportation enrichment concurrently within bounded timeouts."""
-    if lat is None or lon is None or (abs(lat) < 1e-5 and abs(lon) < 1e-5):
-        return {"attractions": [], "hotels": [], "transport": {"is_island": False, "categories": []}}
+    """Run attraction, hotel, and categorized transportation enrichment concurrently with status tracking."""
+    valid = validate_coordinates(lat, lon)
+    if not valid:
+        return {
+            "attractions": [],
+            "hotels": [],
+            "transport": {"is_island": False, "categories": []},
+            "status": {"attractions": "no_coords", "hotels": "no_coords", "transport": "no_coords"},
+        }
+    v_lat, v_lon = valid
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        attr_fut = pool.submit(fetch_enriched_attractions, place_name, lat, lon, 6) if include_attractions else None
-        hotel_fut = pool.submit(fetch_enriched_hotels, city, lat, lon, 6) if include_hotels else None
-        trans_fut = pool.submit(fetch_enriched_transportation, place_name, city, lat, lon, description) if include_transport else None
+        attr_fut = pool.submit(_fetch_attractions_with_status, place_name, v_lat, v_lon, 6) if include_attractions else None
+        hotel_fut = pool.submit(_fetch_hotels_with_status, city, v_lat, v_lon, 6) if include_hotels else None
+        trans_fut = pool.submit(_fetch_transportation_with_status, place_name, city, v_lat, v_lon, description) if include_transport else None
+
+        attr_items, attr_status = attr_fut.result() if attr_fut else ([], "skipped")
+        hotel_items, hotel_status = hotel_fut.result() if hotel_fut else ([], "skipped")
+        trans_data, trans_status = trans_fut.result() if trans_fut else ({"is_island": False, "categories": []}, "skipped")
 
         return {
-            "attractions": attr_fut.result() if attr_fut else [],
-            "hotels": hotel_fut.result() if hotel_fut else [],
-            "transport": trans_fut.result() if trans_fut else {"is_island": False, "categories": []},
+            "attractions": attr_items,
+            "hotels": hotel_items,
+            "transport": trans_data,
+            "status": {
+                "attractions": attr_status,
+                "hotels": hotel_status,
+                "transport": trans_status,
+            },
         }

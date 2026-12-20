@@ -931,6 +931,13 @@
   .dx-chat-input {
     font-size: 16px; /* prevents iOS Safari auto-zoom */
   }
+
+  .dx-icon-btn,
+  .dx-msg-audio-btn,
+  .dx-speak-ctrl-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 480px) {
@@ -949,8 +956,10 @@
   }
 
   .dx-icon-btn {
-    width: 28px;
-    height: 28px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
   }
 
   .dx-voice-wave {

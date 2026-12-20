@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from database.models import (
@@ -12,6 +12,7 @@ from database.models import (
     User,
     UserActivity,
     UserConnection,
+    UserSavedDestination,
 )
 
 POSITIVE_TERMS = {
@@ -76,6 +77,7 @@ def get_friends_overview(db: Session, user_id: int) -> dict:
 
     accepted_ids: set[int] = set()
     incoming_requests = []
+    outgoing_requests = []
     outgoing_ids: set[int] = set()
 
     for conn in all_conns:
@@ -88,6 +90,9 @@ def get_friends_overview(db: Session, user_id: int) -> dict:
                     incoming_requests.append({"connection": conn, "user": requester})
             else:
                 outgoing_ids.add(conn.addressee_id)
+                addressee = db.get(User, conn.addressee_id)
+                if addressee:
+                    outgoing_requests.append({"connection": conn, "user": addressee})
 
     friends = (
         list(db.scalars(select(User).where(User.id.in_(accepted_ids))).all())
@@ -114,6 +119,7 @@ def get_friends_overview(db: Session, user_id: int) -> dict:
     return {
         "friends": friends,
         "incoming_requests": incoming_requests,
+        "outgoing_requests": outgoing_requests,
         "suggestions": suggestions,
         "friend_activities": recent_friend_activities,
     }
@@ -145,7 +151,13 @@ def send_friend_request(db: Session, requester_id: int, identifier: str) -> tupl
     if existing:
         if existing.status == "accepted":
             return False, f"You are already connected with {target.username}."
-        return False, f"A connection request with {target.username} is already {existing.status}."
+        if existing.status == "pending":
+            return False, f"A connection request with {target.username} is already pending."
+        existing.requester_id = requester_id
+        existing.addressee_id = target.id
+        existing.status = "pending"
+        db.flush()
+        return True, f"Friend request sent to {target.username}."
 
     db.add(UserConnection(requester_id=requester_id, addressee_id=target.id, status="pending"))
     db.flush()
@@ -165,6 +177,172 @@ def respond_friend_request(db: Session, connection_id: int, user_id: int, action
     conn.status = "declined"
     db.flush()
     return True, "Friend request declined."
+
+
+def cancel_friend_request(db: Session, connection_id: int, user_id: int) -> tuple[bool, str]:
+    """Cancel an outgoing pending friend request created by user_id."""
+    conn = db.get(UserConnection, connection_id)
+    if not conn or conn.requester_id != user_id or conn.status != "pending":
+        return False, "Outgoing pending friend request not found."
+    db.delete(conn)
+    db.flush()
+    return True, "Friend request cancelled."
+
+
+def remove_friend_connection(
+    db: Session,
+    user_id: int,
+    target_user_id: int | None = None,
+    connection_id: int | None = None,
+) -> tuple[bool, str]:
+    """Remove an accepted friendship involving user_id."""
+    conn = None
+    if connection_id:
+        row = db.get(UserConnection, connection_id)
+        if row and row.status == "accepted" and user_id in {row.requester_id, row.addressee_id}:
+            conn = row
+    elif target_user_id:
+        conn = db.scalar(
+            select(UserConnection).where(
+                UserConnection.status == "accepted",
+                or_(
+                    and_(
+                        UserConnection.requester_id == user_id,
+                        UserConnection.addressee_id == target_user_id,
+                    ),
+                    and_(
+                        UserConnection.requester_id == target_user_id,
+                        UserConnection.addressee_id == user_id,
+                    ),
+                ),
+            )
+        )
+    if not conn:
+        return False, "Friend connection not found."
+    other_id = conn.addressee_id if conn.requester_id == user_id else conn.requester_id
+    other_user = db.get(User, other_id)
+    other_name = other_user.username if other_user else "explorer"
+    db.delete(conn)
+    db.flush()
+    return True, f"Removed {other_name} from your travel circle."
+
+
+def get_friend_profile_view(db: Session, viewer_id: int, target_username: str) -> dict | None:
+    """Build a privacy-enforced view model for /friends/<username>."""
+    clean = (target_username or "").strip()
+    if not clean:
+        return None
+    target = db.scalar(select(User).where(func.lower(User.username) == clean.lower()))
+    if not target:
+        return None
+
+    target_profile = target.profile
+    privacy_level = (target_profile.privacy_level if target_profile else "friends").lower()
+    if privacy_level not in {"public", "friends", "private"}:
+        privacy_level = "friends"
+
+    is_self = target.id == viewer_id
+    conn = None
+    relationship_status = "self" if is_self else "none"
+    if not is_self:
+        conn = db.scalar(
+            select(UserConnection).where(
+                or_(
+                    and_(
+                        UserConnection.requester_id == viewer_id,
+                        UserConnection.addressee_id == target.id,
+                    ),
+                    and_(
+                        UserConnection.requester_id == target.id,
+                        UserConnection.addressee_id == viewer_id,
+                    ),
+                )
+            )
+        )
+        if conn:
+            if conn.status == "accepted":
+                relationship_status = "accepted"
+            elif conn.status == "pending":
+                relationship_status = (
+                    "pending_outgoing" if conn.requester_id == viewer_id else "pending_incoming"
+                )
+
+    can_view_details = (
+        is_self
+        or privacy_level == "public"
+        or (privacy_level == "friends" and relationship_status == "accepted")
+    )
+
+    reviews: list[dict] = []
+    activities: list[dict] = []
+    saved_destinations: list[Destination] = []
+    mutual_friends_count = 0
+
+    if can_view_details:
+        rev_rows = list(
+            db.scalars(
+                select(Review)
+                .where(Review.user_id == target.id)
+                .order_by(Review.created_at.desc())
+                .limit(8)
+            ).all()
+        )
+        for rev in rev_rows:
+            dest = db.get(Destination, rev.destination_id)
+            reviews.append({"review": rev, "destination": dest})
+
+        act_rows = list(
+            db.scalars(
+                select(UserActivity)
+                .where(UserActivity.user_id == target.id)
+                .order_by(UserActivity.created_at.desc())
+                .limit(8)
+            ).all()
+        )
+        for act in act_rows:
+            dest = db.get(Destination, act.destination_id) if act.destination_id else None
+            activities.append({"activity": act, "destination": dest})
+
+        saved_ids = list(
+            db.scalars(
+                select(UserSavedDestination.destination_id)
+                .where(UserSavedDestination.user_id == target.id)
+                .order_by(UserSavedDestination.created_at.desc())
+                .limit(12)
+            ).all()
+        )
+        if saved_ids:
+            dest_map = {
+                d.id: d
+                for d in db.scalars(select(Destination).where(Destination.id.in_(saved_ids))).all()
+            }
+            saved_destinations = [dest_map[did] for did in saved_ids if did in dest_map]
+
+        if not is_self:
+            viewer_friends = get_accepted_friend_ids(db, viewer_id)
+            target_friends = get_accepted_friend_ids(db, target.id)
+            mutual_friends_count = len((viewer_friends & target_friends) - {viewer_id, target.id})
+
+    categories = [
+        c.strip()
+        for c in ((target_profile.preferred_categories if target_profile else "") or "").split(",")
+        if c.strip()
+    ]
+
+    return {
+        "target": target,
+        "profile": target_profile,
+        "privacy_level": privacy_level,
+        "is_self": is_self,
+        "connection": conn,
+        "relationship_status": relationship_status,
+        "can_view_details": can_view_details,
+        "categories": categories if can_view_details else [],
+        "reviews": reviews,
+        "activities": activities,
+        "saved_destinations": saved_destinations,
+        "mutual_friends_count": mutual_friends_count,
+    }
 
 
 def submit_review(

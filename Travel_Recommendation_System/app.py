@@ -29,6 +29,7 @@ from sqlalchemy import func, select
 from config import BASE_DIR, Config
 from database.db_connection import SessionFactory, build_engine, get_db_session, init_db
 from database.models import (
+    AnalysisMetadata,
     Destination,
     ImageAnalysis,
     LocalAmenity,
@@ -38,9 +39,13 @@ from database.models import (
     UploadedImage,
     User,
     UserActivity,
+    UserSavedDestination,
 )
 from database.seed_data import seed_database
-from modules.ai_recognition import identify_destination
+from modules.ai_recognition import _verify_place_online, identify_destination
+from modules.cloud_storage import resolve_or_recover_upload_path
+from modules.geolocation import validate_coordinates
+from modules.session_store import DatabaseSessionInterface, PersistentChatbotSessionStore
 from modules.authentication import (
     admin_session_guard,
     authenticate_admin,
@@ -59,11 +64,14 @@ from modules.authentication import (
 )
 from modules.destination_photo_manifest import DESTINATION_PHOTO_URLS
 from modules.image_processing import validate_and_fetch_image_url, validate_and_save_upload
-from modules.place_enrichment import fetch_enriched_transportation
+from modules.place_enrichment import enrich_location_bundle, fetch_enriched_transportation
 from modules.recommendation import compute_recommendations, get_destination_details
 from modules.social_graph import (
+    cancel_friend_request,
     get_destination_reviews_summary,
+    get_friend_profile_view,
     get_friends_overview,
+    remove_friend_connection,
     respond_friend_request,
     send_friend_request,
     submit_review,
@@ -100,8 +108,39 @@ def _meta_file_path(upload_folder: Path, analysis_id: int) -> Path:
     return upload_folder / f".analysis_meta_{analysis_id}.json"
 
 
-def _save_analysis_metadata(upload_folder: Path, analysis_id: int, rec_result: Any) -> None:
-    """Persist structured recognition & dynamic lookup metadata in an isolated cache without altering DB schema."""
+def _persist_analysis_metadata_dict(
+    upload_folder: Path,
+    analysis_id: int,
+    payload: dict[str, Any],
+    session_factory: Any = None,
+) -> None:
+    """Persist structured recognition metadata dict to DB, L1 cache, and fallback JSON."""
+    serialized = json.dumps(payload, ensure_ascii=False)
+    with _META_LOCK:
+        _META_CACHE[analysis_id] = payload
+    if session_factory is not None:
+        try:
+            with get_db_session(session_factory) as db:
+                row = db.get(AnalysisMetadata, analysis_id)
+                if row is None:
+                    db.add(AnalysisMetadata(analysis_id=analysis_id, payload_json=serialized))
+                else:
+                    row.payload_json = serialized
+        except Exception:
+            pass
+    try:
+        _meta_file_path(upload_folder, analysis_id).write_text(serialized, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _save_analysis_metadata(
+    upload_folder: Path,
+    analysis_id: int,
+    rec_result: Any,
+    session_factory: Any = None,
+) -> None:
+    """Persist structured recognition & dynamic lookup metadata in DB and local L1 cache."""
     payload = {
         "recognition_status": getattr(rec_result, "recognition_status", "UNIDENTIFIED"),
         "landmark_name": getattr(rec_result, "landmark_name", None),
@@ -114,6 +153,8 @@ def _save_analysis_metadata(upload_folder: Path, analysis_id: int, rec_result: A
         "visual_confidence": getattr(rec_result, "visual_confidence", 0.0),
         "db_match_confidence": getattr(rec_result, "db_match_confidence", None),
         "verification_status": getattr(rec_result, "verification_status", "UNVERIFIED"),
+        "coordinate_precision": getattr(rec_result, "coordinate_precision", "none"),
+        "enrichment_status": dict(getattr(rec_result, "enrichment_status", {}) or {}),
         "info_source": getattr(rec_result, "info_source", ""),
         "description": getattr(rec_result, "description", ""),
         "official_url": getattr(rec_result, "official_url", ""),
@@ -124,20 +165,29 @@ def _save_analysis_metadata(upload_folder: Path, analysis_id: int, rec_result: A
         "dynamic_transit": list(getattr(rec_result, "dynamic_transit", []) or []),
         "dynamic_transport": dict(getattr(rec_result, "dynamic_transport", {}) or {}),
     }
-    with _META_LOCK:
-        _META_CACHE[analysis_id] = payload
-    try:
-        _meta_file_path(upload_folder, analysis_id).write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError:
-        pass
+    _persist_analysis_metadata_dict(upload_folder, analysis_id, payload, session_factory=session_factory)
 
 
-def _load_analysis_metadata(upload_folder: Path, analysis_id: int) -> dict[str, Any] | None:
+def _load_analysis_metadata(
+    upload_folder: Path,
+    analysis_id: int,
+    session_factory: Any = None,
+) -> dict[str, Any] | None:
     with _META_LOCK:
         if analysis_id in _META_CACHE:
             return _META_CACHE[analysis_id]
+    if session_factory is not None:
+        try:
+            with get_db_session(session_factory) as db:
+                row = db.get(AnalysisMetadata, analysis_id)
+                if row and row.payload_json:
+                    data = json.loads(row.payload_json)
+                    if isinstance(data, dict):
+                        with _META_LOCK:
+                            _META_CACHE[analysis_id] = data
+                        return data
+        except Exception:
+            pass
     meta_path = _meta_file_path(upload_folder, analysis_id)
     if meta_path.exists():
         try:
@@ -233,6 +283,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     else:
         init_db()
         app_session_factory = SessionFactory
+
+    app.session_interface = DatabaseSessionInterface(app_session_factory)
+    chatbot_store = PersistentChatbotSessionStore(app_session_factory, CHATBOT_SESSION_STORE)
 
     with get_db_session(app_session_factory) as db:
         seed_database(db)
@@ -383,7 +436,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 ).all()
             )
             recent_items = []
+            local_upload_dirs = [upload_folder, default_static_uploads]
             for up in recent_uploads:
+                resolved_url, available = resolve_or_recover_upload_path(up.file_path, local_upload_dirs)
+                if resolved_url and resolved_url != up.file_path:
+                    up.file_path = resolved_url
+                    db.flush()
                 analysis = db.scalar(
                     select(ImageAnalysis).where(ImageAnalysis.uploaded_image_id == up.id)
                 )
@@ -392,7 +450,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     target_id = analysis.confirmed_destination_id or analysis.predicted_destination_id
                     if target_id:
                         dest = db.get(Destination, target_id)
-                recent_items.append({"upload": up, "analysis": analysis, "destination": dest})
+                recent_items.append(
+                    {"upload": up, "analysis": analysis, "destination": dest, "photo_unavailable": not available}
+                )
 
             popular_hubs = list(
                 db.scalars(
@@ -461,15 +521,22 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             db.add(up_row)
             db.flush()
 
-            rec_result = identify_destination(
-                db,
-                image_path=processed.saved_path,
-                exif_lat=processed.exif_lat,
-                exif_lon=processed.exif_lon,
-                browser_lat=browser_lat,
-                browser_lon=browser_lon,
-                scene_hint=scene_hint,
-            )
+            try:
+                rec_result = identify_destination(
+                    db,
+                    image_path=processed.saved_path,
+                    exif_lat=processed.exif_lat,
+                    exif_lon=processed.exif_lon,
+                    browser_lat=browser_lat,
+                    browser_lon=browser_lon,
+                    scene_hint=scene_hint,
+                )
+            finally:
+                if getattr(processed, "is_ephemeral_scratch", False):
+                    try:
+                        processed.saved_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             best_dest = rec_result.best_destination
             analysis = ImageAnalysis(
@@ -506,7 +573,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
             analysis_id = analysis.id
 
-        _save_analysis_metadata(upload_folder, analysis_id, rec_result)
+        _save_analysis_metadata(upload_folder, analysis_id, rec_result, session_factory=app_session_factory)
         return redirect(url_for("recommendations", analysis_id=analysis_id))
 
     @app.route("/recommendations/<int:analysis_id>")
@@ -523,6 +590,14 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             if not upload_row or upload_row.user_id != user_id:
                 flash("You do not have permission to view this upload.", "error")
                 return redirect(url_for("dashboard"))
+
+            resolved_url, upload_available = resolve_or_recover_upload_path(
+                upload_row.file_path, [upload_folder, default_static_uploads]
+            )
+            if resolved_url and resolved_url != upload_row.file_path:
+                upload_row.file_path = resolved_url
+                db.flush()
+            upload_photo_unavailable = not upload_available
 
             active_dest_id = analysis.confirmed_destination_id or analysis.predicted_destination_id
             active_dest = db.get(Destination, active_dest_id) if active_dest_id else None
@@ -569,19 +644,34 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
             dest_bundle = get_destination_details(db, active_dest.id) if active_dest else {}
             for sp in dest_bundle.get("nearby_spots", [])[:6]:
-                map_points.append(
-                    {
-                        "id": f"spot-{sp.id}",
-                        "name": sp.name,
-                        "lat": sp.latitude,
-                        "lon": sp.longitude,
-                        "distance_km": sp.distance_km,
-                    }
-                )
+                sp_coords = validate_coordinates(sp.latitude, sp.longitude)
+                if sp_coords:
+                    map_points.append(
+                        {
+                            "id": f"spot-{sp.id}",
+                            "name": sp.name,
+                            "lat": sp_coords[0],
+                            "lon": sp_coords[1],
+                            "category": sp.category,
+                            "distance_km": sp.distance_km,
+                        }
+                    )
+            for idx, h in enumerate((dest_bundle.get("hotels") or [])[:4], start=1):
+                hc = validate_coordinates(h.latitude, h.longitude)
+                if hc:
+                    map_points.append(
+                        {
+                            "id": f"hotel-{idx}",
+                            "name": h.name,
+                            "lat": hc[0],
+                            "lon": hc[1],
+                            "category": "Stay",
+                        }
+                    )
 
             db.expunge_all()
 
-        dynamic_place = _load_analysis_metadata(upload_folder, analysis_id)
+        dynamic_place = _load_analysis_metadata(upload_folder, analysis_id, session_factory=app_session_factory)
         confirm_hubs = all_hubs
         show_confirm_dropdown = bool(analysis.needs_clarification)
         if dynamic_place and not active_dest:
@@ -593,27 +683,55 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 plausible_set = set(plausible_ids)
                 confirm_hubs = [h for h in all_hubs if h.id in plausible_set] or all_hubs
 
-            d_lat = dynamic_place.get("latitude")
-            d_lon = dynamic_place.get("longitude")
-            if d_lat is not None and d_lon is not None:
+            d_coords = validate_coordinates(dynamic_place.get("latitude"), dynamic_place.get("longitude"))
+            if d_coords:
                 map_points.append(
                     {
                         "id": "dynamic-primary",
+                        "is_primary": True,
                         "name": dynamic_place.get("landmark_name") or "Recognized Location",
-                        "lat": float(d_lat),
-                        "lon": float(d_lon),
+                        "lat": d_coords[0],
+                        "lon": d_coords[1],
                         "url": dynamic_place.get("official_url") or "",
                     }
                 )
                 for idx, sp in enumerate((dynamic_place.get("dynamic_nearby_spots") or [])[:6], start=1):
-                    if sp.get("latitude") is not None and sp.get("longitude") is not None:
+                    sc = validate_coordinates(sp.get("latitude"), sp.get("longitude"))
+                    if sc:
                         map_points.append(
                             {
                                 "id": f"dyn-spot-{idx}",
                                 "name": sp.get("name") or "Nearby attraction",
-                                "lat": float(sp["latitude"]),
-                                "lon": float(sp["longitude"]),
+                                "lat": sc[0],
+                                "lon": sc[1],
+                                "category": sp.get("category") or "Attraction",
                                 "distance_km": sp.get("distance_km"),
+                            }
+                        )
+                for idx, h in enumerate((dynamic_place.get("dynamic_hotels") or [])[:4], start=1):
+                    hc = validate_coordinates(h.get("lat"), h.get("lon"))
+                    if hc:
+                        map_points.append(
+                            {
+                                "id": f"hotel-{idx}",
+                                "name": h.get("name") or "Hotel",
+                                "lat": hc[0],
+                                "lon": hc[1],
+                                "category": h.get("category") or "Hotel",
+                                "distance_km": h.get("distance_km"),
+                            }
+                        )
+                for idx, tr in enumerate((dynamic_place.get("dynamic_transit") or [])[:4], start=1):
+                    tc = validate_coordinates(tr.get("lat"), tr.get("lon"))
+                    if tc:
+                        map_points.append(
+                            {
+                                "id": f"transit-{idx}",
+                                "name": tr.get("name") or "Transit",
+                                "lat": tc[0],
+                                "lon": tc[1],
+                                "category": tr.get("category") or "Transit",
+                                "distance_km": tr.get("distance_km"),
                             }
                         )
 
@@ -630,19 +748,121 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             except Exception:
                 live_transport = {}
 
+        enrichment_status: dict[str, str] = {"attractions": "ok", "hotels": "ok", "transport": "ok"}
+        if dynamic_place and not active_dest:
+            stored_status = dynamic_place.get("enrichment_status")
+            if isinstance(stored_status, dict) and stored_status:
+                enrichment_status = {
+                    "attractions": str(stored_status.get("attractions") or "empty"),
+                    "hotels": str(stored_status.get("hotels") or "empty"),
+                    "transport": str(stored_status.get("transport") or "empty"),
+                }
+            elif validate_coordinates(dynamic_place.get("latitude"), dynamic_place.get("longitude")) is None:
+                enrichment_status = {"attractions": "no_coords", "hotels": "no_coords", "transport": "no_coords"}
+
         return render_template(
             "recommendations.html",
             analysis=analysis,
             upload=upload_row,
+            upload_photo_unavailable=upload_photo_unavailable,
             active_dest=active_dest,
             recommendations=enriched_recs,
             dest_bundle=dest_bundle,
             all_hubs=confirm_hubs,
             show_confirm_dropdown=show_confirm_dropdown,
             dynamic_place=dynamic_place,
+            enrichment_status=enrichment_status,
             live_transport=live_transport,
             map_points=map_points,
         )
+
+    @app.route("/recommendations/<int:analysis_id>/retry-enrichment", methods=["POST"])
+    @login_required
+    def retry_enrichment(analysis_id: int):
+        """Re-run geocoding and/or nearby POI lookups without repeating Gemini Vision inference."""
+        user_id = session["user_id"]
+        with get_db_session(app_session_factory) as db:
+            analysis = db.get(ImageAnalysis, analysis_id)
+            upload_row = db.get(UploadedImage, analysis.uploaded_image_id) if analysis else None
+            if not analysis or not upload_row or upload_row.user_id != user_id:
+                flash("Analysis record not found.", "error")
+                return redirect(url_for("dashboard"))
+            active_dest_id = analysis.confirmed_destination_id or analysis.predicted_destination_id
+            active_dest = db.get(Destination, active_dest_id) if active_dest_id else None
+            db.expunge_all()
+
+        dynamic_place = _load_analysis_metadata(upload_folder, analysis_id, session_factory=app_session_factory) or {}
+        if active_dest:
+            flash("Destination is already matched to the verified catalog.", "info")
+            return redirect(url_for("recommendations", analysis_id=analysis_id))
+
+        landmark = str(dynamic_place.get("landmark_name") or "").strip()
+        if not landmark:
+            flash("No recognized landmark found yet. Please choose a destination or re-upload.", "error")
+            return redirect(url_for("recommendations", analysis_id=analysis_id))
+
+        valid = validate_coordinates(dynamic_place.get("latitude"), dynamic_place.get("longitude"))
+        city = dynamic_place.get("city")
+        district = dynamic_place.get("district")
+        state = dynamic_place.get("state")
+        country = dynamic_place.get("country")
+
+        if not valid:
+            loc_hint = ", ".join(x for x in [city, state, country] if x)
+            verified_online = _verify_place_online(
+                landmark,
+                loc_hint,
+                timeout_s=4.5,
+                city=city,
+                district=district,
+                state=state,
+                country=country,
+            )
+            geo = verified_online.get("geo")
+            valid = validate_coordinates(geo.get("lat"), geo.get("lon")) if geo else None
+            if valid:
+                dynamic_place["latitude"], dynamic_place["longitude"] = valid
+                dynamic_place["coordinate_precision"] = verified_online.get("coordinate_precision") or "exact"
+                dynamic_place["verification_status"] = verified_online.get("verification_status") or "VERIFIED"
+                if geo:
+                    dynamic_place["city"] = geo.get("city") or city
+                    dynamic_place["district"] = geo.get("district") or district
+                    dynamic_place["state"] = geo.get("state") or state
+                    dynamic_place["country"] = geo.get("country") or country
+                if verified_online.get("wiki_extract"):
+                    dynamic_place["description"] = verified_online["wiki_extract"]
+                if verified_online.get("wiki_url"):
+                    dynamic_place["official_url"] = verified_online["wiki_url"]
+
+        if valid:
+            bundle = enrich_location_bundle(
+                landmark,
+                str(dynamic_place.get("city") or ""),
+                valid[0],
+                valid[1],
+                description=str(dynamic_place.get("description") or ""),
+            )
+            t_bundle = bundle.get("transport") or {}
+            flat_transit = [
+                item
+                for cat in (t_bundle.get("categories") or [])
+                for item in (cat.get("items") or [])
+            ][:10]
+            dynamic_place["dynamic_nearby_spots"] = bundle.get("attractions") or []
+            dynamic_place["dynamic_hotels"] = bundle.get("hotels") or []
+            dynamic_place["dynamic_transit"] = flat_transit
+            dynamic_place["dynamic_transport"] = t_bundle
+            dynamic_place["enrichment_status"] = dict(bundle.get("status") or {})
+            _persist_analysis_metadata_dict(upload_folder, analysis_id, dynamic_place, session_factory=app_session_factory)
+            flash("Updated verified coordinates and nearby travel recommendations.", "success")
+        else:
+            dynamic_place["verification_status"] = dynamic_place.get("verification_status") or "INFO_ONLY"
+            dynamic_place["coordinate_precision"] = "none"
+            dynamic_place["enrichment_status"] = {"attractions": "no_coords", "hotels": "no_coords", "transport": "no_coords"}
+            _persist_analysis_metadata_dict(upload_folder, analysis_id, dynamic_place, session_factory=app_session_factory)
+            flash("Coordinates could not be resolved automatically yet. You can select a nearby hub below.", "info")
+
+        return redirect(url_for("recommendations", analysis_id=analysis_id))
 
     @app.route("/recommendations/<int:analysis_id>/confirm", methods=["POST"])
     @login_required
@@ -782,16 +1002,39 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 if action == "send":
                     target = request.form.get("identifier", "")
                     ok, msg = send_friend_request(db, user_id, target)
+                elif action == "cancel":
+                    conn_id = request.form.get("connection_id", type=int)
+                    ok, msg = cancel_friend_request(db, conn_id or 0, user_id)
+                elif action == "remove":
+                    conn_id = request.form.get("connection_id", type=int)
+                    target_uid = request.form.get("target_user_id", type=int)
+                    ok, msg = remove_friend_connection(
+                        db, user_id, target_user_id=target_uid, connection_id=conn_id
+                    )
                 else:
                     conn_id = request.form.get("connection_id", type=int)
                     ok, msg = respond_friend_request(db, conn_id or 0, user_id, action)
                 flash(msg, "success" if ok else "error")
+            next_url = (request.form.get("next") or "").strip()
+            if next_url.startswith("/friends"):
+                return redirect(next_url)
             return redirect(url_for("friends"))
 
         with get_db_session(app_session_factory) as db:
             overview = get_friends_overview(db, user_id)
             db.expunge_all()
         return render_template("friends.html", overview=overview)
+
+    @app.route("/friends/<username>", methods=["GET"])
+    @login_required
+    def friend_profile(username: str):
+        user_id = session["user_id"]
+        with get_db_session(app_session_factory) as db:
+            profile_view = get_friend_profile_view(db, user_id, username)
+            if not profile_view:
+                abort(404)
+            db.expunge_all()
+        return render_template("friend_profile.html", view=profile_view)
 
     @app.route("/profile", methods=["GET", "POST"])
     @login_required
@@ -808,6 +1051,78 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             return redirect(url_for("profile"))
 
         return render_template("profile.html")
+
+    @app.route("/api/saved", methods=["GET", "POST", "DELETE"])
+    def api_saved_destinations():
+        user_id = session.get("user_id")
+        if not user_id:
+            if request.method == "GET":
+                return jsonify({"ok": True, "authenticated": False, "saved_ids": []})
+            return jsonify({"ok": False, "error": "Please sign in to save destinations."}), 401
+
+        with get_db_session(app_session_factory) as db:
+            if request.method == "POST":
+                payload = request.get_json(silent=True) or {}
+                raw_ids = payload.get("destination_ids")
+                if raw_ids is None and payload.get("destination_id") is not None:
+                    raw_ids = [payload.get("destination_id")]
+                action = str(payload.get("action") or "add").lower()
+                dest_ids = []
+                for item in (raw_ids or []):
+                    try:
+                        dest_ids.append(int(item))
+                    except (TypeError, ValueError):
+                        continue
+
+                if dest_ids:
+                    existing_rows = list(
+                        db.scalars(
+                            select(UserSavedDestination).where(
+                                UserSavedDestination.user_id == user_id,
+                                UserSavedDestination.destination_id.in_(dest_ids),
+                            )
+                        ).all()
+                    )
+                    existing_map = {row.destination_id: row for row in existing_rows}
+                    valid_dest_ids = set(
+                        db.scalars(select(Destination.id).where(Destination.id.in_(dest_ids))).all()
+                    )
+                    for did in dest_ids:
+                        if did not in valid_dest_ids:
+                            continue
+                        if action == "remove" or (action == "toggle" and did in existing_map):
+                            if did in existing_map:
+                                db.delete(existing_map[did])
+                        elif did not in existing_map:
+                            db.add(UserSavedDestination(user_id=user_id, destination_id=did))
+                    db.flush()
+
+            elif request.method == "DELETE":
+                payload = request.get_json(silent=True) or {}
+                dest_id = payload.get("destination_id") or request.args.get("destination_id", type=int)
+                try:
+                    did = int(dest_id)
+                except (TypeError, ValueError):
+                    did = None
+                if did is not None:
+                    row = db.scalar(
+                        select(UserSavedDestination).where(
+                            UserSavedDestination.user_id == user_id,
+                            UserSavedDestination.destination_id == did,
+                        )
+                    )
+                    if row is not None:
+                        db.delete(row)
+                        db.flush()
+
+            rows = list(
+                db.scalars(
+                    select(UserSavedDestination.destination_id)
+                    .where(UserSavedDestination.user_id == user_id)
+                    .order_by(UserSavedDestination.created_at.desc())
+                ).all()
+            )
+        return jsonify({"ok": True, "authenticated": True, "saved_ids": [str(r) for r in rows]})
 
     @app.route("/admin/login", methods=["GET", "POST"])
     def admin_login():
@@ -884,7 +1199,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     def chatbot_history():
         sid = get_or_create_chatbot_sid()
         csrf_token = get_chatbot_csrf_token()
-        history = CHATBOT_SESSION_STORE.get_history(sid)
+        history = chatbot_store.get_history(sid)
         api_key = (app.config.get("SARVAM_API_KEY") or "").strip()
         return jsonify(
             {
@@ -979,6 +1294,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             ),
             is_authenticated=is_authenticated,
             is_admin=is_admin,
+            store=chatbot_store,
         )
 
         if not result.ok:
@@ -1205,7 +1521,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 403,
             )
         sid = get_or_create_chatbot_sid()
-        CHATBOT_SESSION_STORE.clear(sid)
+        chatbot_store.clear(sid)
         return jsonify({"ok": True, "history": []})
 
     return app

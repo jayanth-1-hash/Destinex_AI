@@ -15,7 +15,7 @@
 </dialog>
 
 {% if recent_items %}
-<section class="section-block reveal-on-scroll">
+<section class="section-block">
   <div class="section-head">
     <div>
       <span class="eyebrow">{{icon('clock',13)}} Discovery Log</span>
@@ -25,9 +25,16 @@
   </div>
   <div class="grid-3">
     {% for item in recent_items %}
-      <a class="card card-hover reveal-on-scroll" href="{{ url_for('recommendations', analysis_id=item.analysis.id) if item.analysis else url_for('dashboard') }}">
+      <a class="card card-hover" href="{{ url_for('recommendations', analysis_id=item.analysis.id) if item.analysis else url_for('dashboard') }}">
         <div class="card-img-wrap">
-          <img class="card-img" src="{{ item.upload.file_path }}" alt="Uploaded photo" loading="lazy">
+          {% if item.photo_unavailable %}
+            <div class="img-placeholder">
+              {{icon('camera',24)}}
+              <span>Photo unavailable</span>
+            </div>
+          {% else %}
+            <img class="card-img" src="{{ item.upload.file_path }}" alt="Uploaded photo" loading="lazy">
+          {% endif %}
         </div>
         <div class="card-body">
           <div class="meta-row">
@@ -48,7 +55,7 @@
 {% endif %}
 
 {% if friend_activities %}
-<section class="section-block reveal-on-scroll">
+<section class="section-block">
   <div class="section-head">
     <div>
       <span class="eyebrow">{{icon('users',13)}} Travel Circle</span>
@@ -60,13 +67,23 @@
     {% set chip_colors = ['#FDE68A', '#BFDBFE', '#DDD6FE', '#BBF7D0', '#FED7AA'] %}
     {% for entry in friend_activities %}
       <div class="pastel-row">
-        <div class="person">
-          <span class="p-avatar">{{ (entry.user.username[0]|upper) if entry.user else "F" }}</span>
-          <div>
-            <b>{{ entry.user.username if entry.user else "Friend" }} &middot; {{ entry.activity.activity_type }}</b>
-            <small>{{ entry.activity.details }}</small>
+        {% if entry.user %}
+          <a class="person" href="{{ url_for('friend_profile', username=entry.user.username) }}">
+            <span class="p-avatar">{{ entry.user.username[0]|upper }}</span>
+            <div>
+              <b>{{ entry.user.username }} &middot; {{ entry.activity.activity_type }}</b>
+              <small>{{ entry.activity.details }}</small>
+            </div>
+          </a>
+        {% else %}
+          <div class="person">
+            <span class="p-avatar">F</span>
+            <div>
+              <b>Friend &middot; {{ entry.activity.activity_type }}</b>
+              <small>{{ entry.activity.details }}</small>
+            </div>
           </div>
-        </div>
+        {% endif %}
         {% if entry.destination %}
           <a class="pastel-chip" style="background:{{ chip_colors[loop.index0 % 5] }};" href="{{ url_for('destination_detail', dest_id=entry.destination.id) }}">
             {{ entry.destination.name }} &rarr;

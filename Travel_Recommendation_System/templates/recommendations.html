@@ -27,7 +27,7 @@
   {% set ns.transit_total = dest_bundle.transit_routes|length %}
 {% endif %}
 
-<div class="saas-head reveal-on-scroll">
+<div class="saas-head">
   <div style="flex:1 1 480px; min-width:0;">
     <span class="eyebrow">
       {{icon('spark',13)}}
@@ -46,7 +46,7 @@
   </div>
 </div>
 
-<div class="kpis reveal-on-scroll">
+<div class="kpis">
   <div class="kpi">
     <span>{% if active_dest %}Region &amp; State{% else %}Country &amp; City{% endif %}</span>
     <h2 style="font-size:1.18rem;">
@@ -76,7 +76,7 @@
 <div class="saas-layout" style="margin-bottom: 30px;">
   <div class="saas-main">
     {% if analysis.needs_clarification %}
-    <div class="panel reveal-on-scroll" style="border-color: var(--pastel-amber); background: var(--pastel-amber-bg);">
+    <div class="panel" style="border-color: var(--pastel-amber); background: var(--pastel-amber-bg);">
       {% if dynamic_place and not show_confirm_dropdown %}
         <div class="meta-row" style="margin-bottom:6px;">
           <h3 style="display:inline-flex;align-items:center;gap:8px;margin:0;">{{icon('globe',18)}} International Location Recognized</h3>
@@ -119,7 +119,15 @@
     <div class="split-layout">
       <div class="card" data-spotlight>
         <div class="card-img-wrap" style="aspect-ratio: 16 / 10;">
-          <img class="card-img" src="{{ upload.file_path }}" alt="Uploaded landmark photo">
+          {% if upload_photo_unavailable %}
+            <div class="img-placeholder">
+              {{icon('camera',26)}}
+              <span>Original uploaded photo is unavailable in cloud storage.</span>
+              <a class="btn btn-secondary" href="{{ url_for('upload') }}" style="margin-top: 8px;">Re-upload Photo</a>
+            </div>
+          {% else %}
+            <img class="card-img" data-uploaded-photo="true" data-reupload-url="{{ url_for('upload') }}" src="{{ upload.file_path }}" alt="Uploaded landmark photo">
+          {% endif %}
         </div>
         <div class="card-body">
           <div class="meta-row">
@@ -159,6 +167,9 @@
               {{ [dynamic_place.city, dynamic_place.district, dynamic_place.state, dynamic_place.country]|select|join(', ') }}
               {% if dynamic_place.latitude is not none and dynamic_place.longitude is not none %}
                 &middot; {{ "%.4f"|format(dynamic_place.latitude) }}, {{ "%.4f"|format(dynamic_place.longitude) }}
+                {% if dynamic_place.coordinate_precision == 'locality' %}
+                  <span class="badge badge-warn" style="margin-left:6px;">Approximate Locality</span>
+                {% endif %}
               {% endif %}
             </p>
             {% if dynamic_place.description %}
@@ -186,6 +197,11 @@
             <span class="badge">{{ map_points|length }} pins</span>
           </div>
           <div id="travelMap" class="map-box" data-points='{{ map_points|tojson }}'></div>
+          {% if dynamic_place and not active_dest and (dynamic_place.latitude is none or dynamic_place.longitude is none or enrichment_status.attractions == 'unavailable' or enrichment_status.hotels == 'unavailable' or enrichment_status.transport == 'unavailable') %}
+            <form method="post" action="{{ url_for('retry_enrichment', analysis_id=analysis.id) }}" style="margin-top: 12px;">
+              <button class="btn btn-secondary" type="submit">{{icon('compass',15)}} Retry Location &amp; Nearby Search</button>
+            </form>
+          {% endif %}
         </div>
       </div>
     </div>
@@ -281,9 +297,18 @@
     <div class="card">
       <h3>Location in numbers</h3>
       <div class="nums">
-        <div><b>{{ attr_total }}</b><span>sights</span></div>
-        <div><b>{{ hotel_total }}</b><span>hotels</span></div>
-        <div><b>{{ ns.transit_total }}</b><span>transit</span></div>
+        <div>
+          <b>{{ '—' if (not active_dest and enrichment_status.attractions in ('unavailable', 'no_coords')) else attr_total }}</b>
+          <span>{{ 'unavailable' if (not active_dest and enrichment_status.attractions == 'unavailable') else 'sights' }}</span>
+        </div>
+        <div>
+          <b>{{ '—' if (not active_dest and enrichment_status.hotels in ('unavailable', 'no_coords')) else hotel_total }}</b>
+          <span>{{ 'unavailable' if (not active_dest and enrichment_status.hotels == 'unavailable') else 'hotels' }}</span>
+        </div>
+        <div>
+          <b>{{ '—' if (not active_dest and enrichment_status.transport in ('unavailable', 'no_coords')) else ns.transit_total }}</b>
+          <span>{{ 'unavailable' if (not active_dest and enrichment_status.transport == 'unavailable') else 'transit' }}</span>
+        </div>
       </div>
     </div>
 
@@ -293,8 +318,14 @@
         <div class="check-row done"><span>&#10003; Gemini Vision AI</span><span>Active</span></div>
         {% if active_dest %}
           <div class="check-row done"><span>&#10003; India Catalog Match</span><span>ID #{{ active_dest.id }}</span></div>
-        {% elif dynamic_place and dynamic_place.verification_status == 'VERIFIED' %}
-          <div class="check-row done"><span>&#10003; Online Geo Verified</span><span>Coords</span></div>
+        {% elif dynamic_place and dynamic_place.verification_status == 'VERIFIED' and dynamic_place.latitude is not none and dynamic_place.longitude is not none %}
+          <div class="check-row done"><span>&#10003; Online Geo Verified</span><span>Exact Coords</span></div>
+          <div class="check-row"><span>&#9675; 50-Place India DB</span><span>Outside</span></div>
+        {% elif dynamic_place and dynamic_place.verification_status == 'LOCALITY_VERIFIED' and dynamic_place.latitude is not none and dynamic_place.longitude is not none %}
+          <div class="check-row done"><span>&#10003; Locality Verified</span><span>Area Coords</span></div>
+          <div class="check-row"><span>&#9675; 50-Place India DB</span><span>Outside</span></div>
+        {% elif dynamic_place and dynamic_place.verification_status == 'INFO_ONLY' %}
+          <div class="check-row warn"><span>&#9675; Geo Coordinates</span><span>Unavailable</span></div>
           <div class="check-row"><span>&#9675; 50-Place India DB</span><span>Outside</span></div>
         {% else %}
           <div class="check-row warn"><span>&#9675; Verification</span><span>Pending</span></div>
@@ -370,8 +401,8 @@
               {% if sp.distance_km is not none %}
                 <span class="badge num">{{ sp.distance_km }} km (straight-line)</span>
               {% endif %}
-              {% if sp.rating is not none %}
-                <span class="star-badge">&#9733; {{ "%.1f"|format(sp.rating) }}{% if sp.review_count %} ({{ sp.review_count }}){% endif %}</span>
+              {% if sp.get('rating') is not none %}
+                <span class="star-badge">&#9733; {{ "%.1f"|format(sp.get('rating')) }}{% if sp.get('review_count') %} ({{ sp.get('review_count') }}){% endif %}</span>
               {% endif %}
             </div>
             <h3 class="card-title">{{ sp.name }}</h3>
@@ -405,7 +436,18 @@
     </div>
   {% else %}
     <div class="panel">
-      <p class="muted" style="margin:0;">No nearby recommendations available yet for this photo.</p>
+      {% if not active_dest and enrichment_status.attractions == 'no_coords' %}
+        <p class="muted" style="margin:0 0 10px;">Nearby attractions require verified geographic coordinates first. Retry lookup or confirm a hub above.</p>
+      {% elif not active_dest and enrichment_status.attractions == 'unavailable' %}
+        <p class="muted" style="margin:0 0 10px;">External attraction lookup was temporarily unavailable.</p>
+      {% else %}
+        <p class="muted" style="margin:0;">No nearby attractions found within range for this photo.</p>
+      {% endif %}
+      {% if dynamic_place and not active_dest and enrichment_status.attractions in ('unavailable', 'no_coords') %}
+        <form method="post" action="{{ url_for('retry_enrichment', analysis_id=analysis.id) }}" style="margin-top: 8px;">
+          <button class="btn btn-secondary" type="submit">{{icon('compass',15)}} Retry Nearby Search</button>
+        </form>
+      {% endif %}
     </div>
   {% endif %}
 </section>
@@ -442,11 +484,11 @@
           </div>
           <h3 class="card-title">{{ h.name }}</h3>
           <p class="card-sub">{{icon('pin',12)}} {{ h.address }}</p>
-          {% if h.rating is not none %}
+          {% if h.get('rating') is not none %}
             <p class="card-sub num" style="margin-bottom:8px;color:var(--ink);">
-              <strong>&#9733; {{ "%.1f"|format(h.rating) }} / {{ h.rating_scale or 5 }}</strong>
-              {% if h.review_count %} ({{ h.review_count }} guest reviews){% endif %}
-              {% if h.rating_source %} &middot; {{ h.rating_source }}{% endif %}
+              <strong>&#9733; {{ "%.1f"|format(h.get('rating')) }} / {{ h.get('rating_scale') or 5 }}</strong>
+              {% if h.get('review_count') %} ({{ h.get('review_count') }} guest reviews){% endif %}
+              {% if h.get('rating_source') %} &middot; {{ h.get('rating_source') }}{% endif %}
             </p>
           {% else %}
             <p class="muted" style="font-size:0.82rem;margin:0 0 8px;">Rating unavailable &middot; Reviews unavailable</p>
