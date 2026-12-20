@@ -33,7 +33,7 @@
               <span>Photo unavailable</span>
             </div>
           {% else %}
-            <img class="card-img" src="{{ item.upload.file_path }}" alt="Uploaded photo" loading="lazy">
+            <img class="card-img" src="{{ item.display_url or item.upload.file_path }}" alt="Uploaded photo" loading="lazy">
           {% endif %}
         </div>
         <div class="card-body">

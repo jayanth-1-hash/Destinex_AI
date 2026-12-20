@@ -165,3 +165,88 @@ def test_admin_unified_login_auto_redirects_to_admin_dashboard_and_logout(admin_
     assert out.status_code == 302
     assert "/login" in out.headers["Location"]
     assert admin_client.get("/admin", follow_redirects=False).status_code == 302
+
+
+def test_admin_tracks_user_login_locations_searches_and_all_50_locations(admin_client):
+    # Register a new explorer with Vercel geo headers
+    reg = admin_client.post(
+        "/register",
+        data={
+            "username": "geo_explorer",
+            "email": "geo@example.com",
+            "password": "GeoPass!2026",
+            "full_name": "Geo Explorer",
+            "home_city": "Visakhapatnam",
+            "interests": ["beach", "temple"],
+        },
+        headers={
+            "X-Vercel-IP-City": "Visakhapatnam",
+            "X-Vercel-IP-Country-Region": "AP",
+            "X-Vercel-IP-Country": "IN",
+            "X-Vercel-IP-Latitude": "17.6868",
+            "X-Vercel-IP-Longitude": "83.2185",
+        },
+        follow_redirects=False,
+    )
+    assert reg.status_code == 302
+
+    # Log a directory search and destination view as geo_explorer
+    sr = admin_client.post(
+        "/api/activity/search",
+        json={"search_type": "directory", "query_text": "Araku Valley", "region_filter": "South"},
+        headers={"X-Vercel-IP-City": "Visakhapatnam", "X-Vercel-IP-Country": "IN"},
+    )
+    assert sr.status_code == 200
+    assert sr.get_json()["logged"] is True
+
+    dest_res = admin_client.get("/destination/1", follow_redirects=False)
+    assert dest_res.status_code == 200
+
+    # Upload sample photo -> stores thumbnail fallback & search log
+    from io import BytesIO
+    from PIL import Image
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), (30, 120, 160)).save(buf, format="PNG")
+    buf.seek(0)
+    up_res = admin_client.post(
+        "/upload",
+        data={"photo": (buf, "sample_landmark.png"), "scene_hint": "Tirumala Hills"},
+        content_type="multipart/form-data",
+        follow_redirects=False,
+    )
+    assert up_res.status_code == 302
+
+    # Sign out user and sign in as admin to inspect full /admin visibility
+    admin_client.get("/logout")
+    adm = admin_client.post(
+        "/login",
+        data={"identifier": "admin@destinex.test", "password": "StrongAdminPass!2026"},
+        headers={"X-Vercel-IP-City": "Hyderabad", "X-Vercel-IP-Country": "IN"},
+        follow_redirects=True,
+    )
+    assert adm.status_code == 200
+    html = adm.get_data(as_text=True)
+    assert "geo_explorer" in html
+    assert "Visakhapatnam" in html
+    assert "Hyderabad" in html
+    assert "Araku Valley" in html
+    assert "Tirumala Hills" in html
+    assert "All 50 Locations DB" in html
+    assert "Golconda Fort" in html
+
+    # Verify DB-backed thumbnail fallback endpoint serves JPEG to owner/admin
+    from database.models import UploadedImage
+    from database.db_connection import build_engine, get_db_session
+    from sqlalchemy import select
+    from sqlalchemy.orm import scoped_session, sessionmaker
+    eng = build_engine(admin_client.application.config["DATABASE_URL"])
+    sf = scoped_session(sessionmaker(bind=eng, autoflush=False, expire_on_commit=False))
+    with get_db_session(sf) as db:
+        up_row = db.scalar(select(UploadedImage).order_by(UploadedImage.id.desc()))
+        assert up_row is not None
+        assert up_row.thumbnail_data and up_row.thumbnail_data.startswith("data:image/jpeg;base64,")
+        up_id = up_row.id
+
+    photo_res = admin_client.get(f"/uploads/{up_id}/photo")
+    assert photo_res.status_code == 200
+    assert photo_res.mimetype == "image/jpeg"

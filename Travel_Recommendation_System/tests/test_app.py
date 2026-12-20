@@ -274,7 +274,7 @@ def test_persistent_sessions_saved_destinations_and_analysis_metadata(tmp_path):
             "TESTING": True,
             "DATABASE_URL": db_url,
             "UPLOAD_FOLDER": upload_dir,
-            "SECRET_KEY": "",
+            "GEMINI_API_KEY": "",
         }
     )
     c1 = app1.test_client()
@@ -326,7 +326,7 @@ def test_persistent_sessions_saved_destinations_and_analysis_metadata(tmp_path):
             "TESTING": True,
             "DATABASE_URL": db_url,
             "UPLOAD_FOLDER": tmp_path / "other_uploads",
-            "SECRET_KEY": "",
+            "GEMINI_API_KEY": "",
         }
     )
     c2 = app2.test_client()
@@ -733,11 +733,20 @@ def test_regression_palolem_and_kodandarama_geocoding_and_retry(monkeypatch, cli
     assert b"Venky Residency" in retry_res.data
     assert b"Exact Coords" in retry_res.data
 
-    # Legacy missing upload path shows explicit unavailable placeholder + re-upload button
+    # Missing file path rescues cleanly when DB thumbnail fallback exists,
+    # while legacy missing upload path (without thumbnail_data) shows explicit placeholder + re-upload button
     eng = create_engine(client.application.config["DATABASE_URL"])
     with sessionmaker(bind=eng)() as db:
         up_row = db.scalars(select(UploadedImage).order_by(UploadedImage.id.desc())).first()
         up_row.file_path = "/static/uploads/missing_ephemeral_file.jpg"
+        db.commit()
+    rescued_page = client.get(k_loc)
+    assert rescued_page.status_code == 200
+    assert b"/photo" in rescued_page.data
+
+    with sessionmaker(bind=eng)() as db:
+        up_row = db.scalars(select(UploadedImage).order_by(UploadedImage.id.desc())).first()
+        up_row.thumbnail_data = None
         db.commit()
     broken_page = client.get(k_loc)
     assert broken_page.status_code == 200

@@ -126,7 +126,7 @@
               <a class="btn btn-secondary" href="{{ url_for('upload') }}" style="margin-top: 8px;">Re-upload Photo</a>
             </div>
           {% else %}
-            <img class="card-img" data-uploaded-photo="true" data-reupload-url="{{ url_for('upload') }}" src="{{ upload.file_path }}" alt="Uploaded landmark photo">
+            <img class="card-img" data-uploaded-photo="true" data-reupload-url="{{ url_for('upload') }}" src="{{ upload_display_url or upload.file_path }}" alt="Uploaded landmark photo">
           {% endif %}
         </div>
         <div class="card-body">

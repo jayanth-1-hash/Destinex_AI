@@ -25,20 +25,24 @@
 
 <div class="kpis">
   <div class="kpi">
-    <span>Destinations</span>
+    <span>Curated Locations</span>
     <h2 class="num" data-countup="{{ stats.destinations }}">{{ stats.destinations }}</h2>
   </div>
   <div class="kpi">
-    <span>Nearby Sights</span>
-    <h2 class="num" data-countup="{{ stats.nearby_spots }}">{{ stats.nearby_spots }}</h2>
-  </div>
-  <div class="kpi">
-    <span>Stays &amp; Dining</span>
-    <h2 class="num" data-countup="{{ stats.amenities }}">{{ stats.amenities }}</h2>
+    <span>Nearby Sights &amp; Stays</span>
+    <h2 class="num" data-countup="{{ stats.nearby_spots + stats.amenities }}">{{ stats.nearby_spots + stats.amenities }}</h2>
   </div>
   <div class="kpi">
     <span>Registered Accounts</span>
     <h2 class="num" data-countup="{{ stats.users }}">{{ stats.users }}</h2>
+  </div>
+  <div class="kpi">
+    <span>Login Events</span>
+    <h2 class="num" data-countup="{{ stats.login_logs }}">{{ stats.login_logs }}</h2>
+  </div>
+  <div class="kpi">
+    <span>User Searches</span>
+    <h2 class="num" data-countup="{{ stats.search_logs }}">{{ stats.search_logs }}</h2>
   </div>
   <div class="kpi">
     <span>Photo Analyses</span>
@@ -46,87 +50,295 @@
   </div>
 </div>
 
+<div class="tabs-bar" role="group" aria-label="Admin sections" style="margin-bottom:20px;">
+  <button class="tab-btn active" type="button" data-tab-target="adminTabAccounts">
+    {{icon('users',17)}} Users &amp; Activity ({{ account_rows|length }})
+  </button>
+  <button class="tab-btn" type="button" data-tab-target="adminTabLogins">
+    {{icon('pin',17)}} Login Locations ({{ login_rows|length }})
+  </button>
+  <button class="tab-btn" type="button" data-tab-target="adminTabSearches">
+    {{icon('search',17)}} User Searches ({{ search_rows|length }})
+  </button>
+  <button class="tab-btn" type="button" data-tab-target="adminTabAnalyses">
+    {{icon('camera',17)}} Analyzed Photos ({{ recent_analyses|length }})
+  </button>
+  <button class="tab-btn" type="button" data-tab-target="adminTabLocations">
+    {{icon('globe',17)}} All {{ destination_catalog|length }} Locations DB
+  </button>
+</div>
+
 <div class="saas-layout" style="margin-bottom:28px;">
   <div class="saas-main">
-    <section class="panel">
-      <div class="section-head" style="margin-bottom:14px;">
-        <div>
-          <span class="eyebrow">{{icon('clock',13)}} Recognition Activity</span>
-          <h2>Recent AI Analyses</h2>
+    <section id="adminTabAccounts" class="tab-panel active">
+      <div class="panel">
+        <div class="section-head" style="margin-bottom:14px;">
+          <div>
+            <span class="eyebrow">{{icon('users',13)}} Per-Account Profiles &amp; Activity</span>
+            <h2>Registered Users, Locations, Searches &amp; Photos</h2>
+          </div>
+          <span class="badge">Masked emails &middot; Zero passwords</span>
         </div>
-        <span class="badge num">Latest {{ recent_analyses|length }}</span>
-      </div>
-      {% if recent_analyses %}
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>Model</th>
-                <th>Matched Dest ID</th>
-                <th>Score</th>
-                <th>Clarification</th>
-                <th>Timestamp</th>
+                <th>User</th>
+                <th>Profile &amp; Interests</th>
+                <th>Latest Login Location</th>
+                <th>Searches &amp; Photos</th>
+                <th>Joined</th>
               </tr>
             </thead>
             <tbody>
-              {% for row in recent_analyses %}
+              {% for u in account_rows %}
                 <tr>
-                  <td class="num">#{{ row.id }}</td>
-                  <td>{{ row.model_used }}</td>
-                  <td class="num">{{ row.predicted_destination_id if row.predicted_destination_id else "—" }}</td>
-                  <td class="num">{{ ((row.confidence_score * 100)|round|int) }}%</td>
                   <td>
-                    {% if row.needs_clarification %}
-                      <span class="badge badge-warn">Review</span>
-                    {% else %}
-                      <span class="badge badge-success">Matched</span>
+                    <strong style="display:block;">{{ u.username }} <span class="badge {{ 'badge-accent' if u.role == 'admin' else '' }}" style="margin-left:4px;">{{ u.role }}</span></strong>
+                    <small class="muted num">#{{ u.id }} &middot; {{ u.full_name }}</small><br>
+                    <small class="muted num">{{ u.masked_email }}</small>
+                  </td>
+                  <td>
+                    <div><strong>Home:</strong> {{ u.home_city }}</div>
+                    <small class="muted">{{ u.interests }}</small><br>
+                    <small class="badge" style="margin-top:4px;">Privacy: {{ u.privacy_level }} &middot; {{ u.saved_count }} saved</small>
+                  </td>
+                  <td>
+                    <div><strong>{{ u.last_location }}</strong></div>
+                    <small class="muted num">IP: {{ u.last_ip }}</small><br>
+                    <small class="muted num">{{ u.last_seen }}</small>
+                  </td>
+                  <td>
+                    <div style="margin-bottom:4px;">
+                      <span class="badge badge-teal num">{{ u.search_count }} searches</span>
+                      <span class="badge badge-accent num">{{ u.upload_count }} uploads</span>
+                    </div>
+                    {% if u.recent_searches %}
+                      <div style="font-size:0.78rem;color:var(--ink-soft);">
+                        <strong>Searches:</strong> {{ u.recent_searches|join(', ') }}
+                      </div>
+                    {% endif %}
+                    {% if u.recent_photos %}
+                      <div style="font-size:0.78rem;color:var(--ink-soft);margin-top:2px;">
+                        <strong>Photos:</strong>
+                        {% for ph in u.recent_photos %}
+                          {{ ph.place_name }} ({{ (ph.confidence_score * 100)|round|int }}%){% if not loop.last %}, {% endif %}
+                        {% endfor %}
+                      </div>
                     {% endif %}
                   </td>
-                  <td class="num">{{ row.created_at.strftime('%Y-%m-%d %H:%M') if row.created_at else "—" }}</td>
+                  <td class="num">{{ u.created_at }}</td>
                 </tr>
               {% endfor %}
             </tbody>
           </table>
         </div>
-      {% else %}
-        <p class="muted" style="margin:0;">No image analyses recorded yet.</p>
-      {% endif %}
+      </div>
     </section>
 
-    <section class="panel">
-      <div class="section-head" style="margin-bottom:14px;">
-        <div>
-          <span class="eyebrow">{{icon('users',13)}} Directory</span>
-          <h2>Accounts Overview</h2>
+    <section id="adminTabLogins" class="tab-panel">
+      <div class="panel">
+        <div class="section-head" style="margin-bottom:14px;">
+          <div>
+            <span class="eyebrow">{{icon('pin',13)}} Geolocation Audit</span>
+            <h2>User Login &amp; Registration Locations</h2>
+          </div>
+          <span class="badge num">Latest {{ login_rows|length }}</span>
         </div>
-        <span class="badge">Masked emails &middot; Zero credentials</span>
+        {% if login_rows %}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Account</th>
+                  <th>Status</th>
+                  <th>Detected Location</th>
+                  <th>Source &amp; IP</th>
+                  <th>Time (UTC)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for lg in login_rows %}
+                  <tr>
+                    <td class="num">#{{ lg.id }}</td>
+                    <td><strong>{{ lg.username }}</strong></td>
+                    <td>
+                      <span class="badge {{ 'badge-success' if lg.status in ('success', 'register') else 'badge-warn' }}">{{ lg.status }}</span>
+                    </td>
+                    <td>{{ lg.location }}</td>
+                    <td class="num">{{ lg.source }} &middot; {{ lg.ip_address }}</td>
+                    <td class="num">{{ lg.created_at }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p class="muted" style="margin:0;">No login location events recorded yet. Events are logged automatically on every registration and sign-in.</p>
+        {% endif %}
       </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>Username</th>
-              <th>Contact</th>
-              <th>Role</th>
-              <th>Created</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for u in account_rows %}
+    </section>
+
+    <section id="adminTabSearches" class="tab-panel">
+      <div class="panel">
+        <div class="section-head" style="margin-bottom:14px;">
+          <div>
+            <span class="eyebrow">{{icon('search',13)}} Exploration Telemetry</span>
+            <h2>Recent User Searches &amp; Views</h2>
+          </div>
+          <span class="badge num">Latest {{ search_rows|length }}</span>
+        </div>
+        {% if search_rows %}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>User</th>
+                  <th>Type</th>
+                  <th>Query / Destination</th>
+                  <th>Region / Location</th>
+                  <th>Time (UTC)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for sr in search_rows %}
+                  <tr>
+                    <td class="num">#{{ sr.id }}</td>
+                    <td><strong>{{ sr.username }}</strong></td>
+                    <td><span class="badge">{{ sr.search_type }}</span></td>
+                    <td>{{ sr.query_text }}</td>
+                    <td>{{ sr.region_filter }} &middot; {{ sr.location_label }}</td>
+                    <td class="num">{{ sr.created_at }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p class="muted" style="margin:0;">No search queries recorded yet. Directory searches, photo uploads, destination views, and chatbot questions appear here.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section id="adminTabAnalyses" class="tab-panel">
+      <div class="panel">
+        <div class="section-head" style="margin-bottom:14px;">
+          <div>
+            <span class="eyebrow">{{icon('camera',13)}} Recognition Activity</span>
+            <h2>Uploaded Photos &amp; AI Analyses</h2>
+          </div>
+          <span class="badge num">Latest {{ recent_analyses|length }}</span>
+        </div>
+        {% if recent_analyses %}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>User</th>
+                  <th>Photo</th>
+                  <th>Identified Location</th>
+                  <th>Model &amp; Confidence</th>
+                  <th>Status</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in recent_analyses %}
+                  <tr>
+                    <td class="num">#{{ row.id }}</td>
+                    <td><strong>{{ row.username }}</strong></td>
+                    <td>
+                      {% if row.photo_src %}
+                        <a href="{{ row.photo_src }}" target="_blank" rel="noopener">
+                          <img src="{{ row.photo_src }}" alt="{{ row.place_name }}" style="width:52px;height:38px;object-fit:cover;border-radius:8px;border:1px solid var(--border);">
+                        </a>
+                      {% else %}
+                        <span class="muted">Unavailable</span>
+                      {% endif %}
+                    </td>
+                    <td>
+                      <strong>{{ row.place_name }}</strong>
+                      {% if row.predicted_destination_id %}
+                        <br><small class="muted num">DB ID #{{ row.predicted_destination_id }}</small>
+                      {% endif %}
+                    </td>
+                    <td class="num">
+                      {{ row.model_used }}<br>
+                      <strong>{{ ((row.confidence_score * 100)|round|int) }}%</strong>
+                      {% if row.visual_confidence %}
+                        <small class="muted">(Visual {{ (row.visual_confidence * 100)|round|int }}%)</small>
+                      {% endif %}
+                    </td>
+                    <td>
+                      {% if row.needs_clarification %}
+                        <span class="badge badge-warn">{{ row.verification_status }}</span>
+                      {% else %}
+                        <span class="badge badge-success">{{ row.verification_status }}</span>
+                      {% endif %}
+                    </td>
+                    <td class="num">{{ row.created_at.strftime('%Y-%m-%d %H:%M') if row.created_at else "—" }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p class="muted" style="margin:0;">No image analyses recorded yet.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section id="adminTabLocations" class="tab-panel">
+      <div class="panel">
+        <div class="section-head" style="margin-bottom:14px;">
+          <div>
+            <span class="eyebrow">{{icon('globe',13)}} Master Database</span>
+            <h2>All {{ destination_catalog|length }} Curated Locations</h2>
+          </div>
+          <label class="finder" style="min-width:220px;">
+            {{icon('search',15)}}
+            <input type="search" id="adminDestFilter" placeholder="Filter 50 locations...">
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="adminLocationsTable">
+            <thead>
               <tr>
-                <td class="num">#{{ u.id }}</td>
-                <td><strong>{{ u.username }}</strong></td>
-                <td class="num">{{ u.masked_email }}</td>
-                <td>
-                  <span class="badge {{ 'badge-accent' if u.role == 'admin' else '' }}">{{ u.role }}</span>
-                </td>
-                <td class="num">{{ u.created_at }}</td>
+                <th>ID</th>
+                <th>Destination</th>
+                <th>State &amp; Region</th>
+                <th>Category</th>
+                <th>Coordinates</th>
+                <th>Enrichment</th>
+                <th>Guide</th>
               </tr>
-            {% endfor %}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {% for d in destination_catalog %}
+                <tr data-admin-dest="{{ d.name }} {{ d.state }} {{ d.region }} {{ d.category }}">
+                  <td class="num">#{{ d.id }}</td>
+                  <td>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <img src="{{ d.image_url }}" alt="{{ d.name }}" loading="lazy" style="width:44px;height:32px;object-fit:cover;border-radius:6px;flex-shrink:0;">
+                      <div>
+                        <strong>{{ d.name }}</strong><br>
+                        <small class="muted">&#9733; {{ "%.1f"|format(d.avg_rating) }} &middot; {{ d.best_season }}</small>
+                      </div>
+                    </div>
+                  </td>
+                  <td>{{ d.state }}<br><small class="muted">{{ d.region }} India</small></td>
+                  <td><span class="badge badge-teal">{{ d.category }}</span></td>
+                  <td class="num">{{ "%.4f"|format(d.latitude) }}, {{ "%.4f"|format(d.longitude) }}</td>
+                  <td class="num">{{ d.spots }} sights &middot; {{ d.amenities }} stays &middot; {{ d.transit }} transit</td>
+                  <td><a class="btn btn-secondary" style="padding:5px 10px;min-height:34px;" href="{{ url_for('destination_detail', dest_id=d.id) }}">Open</a></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
   </div>
@@ -137,11 +349,15 @@
       <div class="checklist">
         <div class="check-row done"><span>Vision Model</span><span>{{ sys_info.gemini_model }}</span></div>
         <div class="check-row done"><span>Database Engine</span><span>{{ sys_info.db_dialect }}</span></div>
-        <div class="check-row"><span>DB Threshold</span><span>{{ sys_info.threshold }}</span></div>
+        <div class="check-row {{ 'done' if sys_info.blob_configured else 'warn' }}">
+          <span>Cloud Blob Storage</span>
+          <span>{{ "Configured" if sys_info.blob_configured else "DB Fallback" }}</span>
+        </div>
         <div class="check-row {{ 'done' if sys_info.gemini_configured else 'warn' }}">
           <span>Gemini Key</span>
           <span>{{ "Configured" if sys_info.gemini_configured else "Missing" }}</span>
         </div>
+        <div class="check-row"><span>DB Threshold</span><span>{{ sys_info.threshold }}</span></div>
       </div>
     </div>
 
@@ -155,4 +371,19 @@
     </div>
   </aside>
 </div>
+
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const filterInput = document.getElementById("adminDestFilter");
+  const rows = [...document.querySelectorAll("[data-admin-dest]")];
+  if (filterInput && rows.length) {
+    filterInput.addEventListener("input", () => {
+      const q = filterInput.value.toLowerCase().trim();
+      rows.forEach((row) => {
+        row.hidden = q ? !row.dataset.adminDest.toLowerCase().includes(q) : false;
+      });
+    });
+  }
+});
+</script>
 {% endblock %}
