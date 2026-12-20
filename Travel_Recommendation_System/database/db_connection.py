@@ -13,10 +13,43 @@ from config import Config
 from database.models import Base
 
 
+def _normalize_database_url(raw_url: str) -> tuple[str, dict]:
+    """Normalize Postgres/Supabase/SQLite URLs for SQLAlchemy + pg8000 and return connect_args."""
+    import ssl
+    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+    url = (raw_url or "").strip()
+    if url.startswith("sqlite"):
+        return url, {"check_same_thread": False}
+
+    if url.startswith("postgres://"):
+        url = "postgresql+pg8000://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+pg8000://" + url[len("postgresql://"):]
+    elif url.startswith("postgresql+psycopg2://") or url.startswith("postgresql+psycopg://"):
+        url = "postgresql+pg8000://" + url.split("://", 1)[1]
+
+    if url.startswith("postgresql+pg8000://"):
+        parsed = urlparse(url)
+        query_items = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        sslmode = query_items.pop("sslmode", "").lower()
+        for unsupported in ("pgbouncer", "supa", "channel_binding", "options"):
+            query_items.pop(unsupported, None)
+        clean_url = urlunparse(parsed._replace(query=urlencode(query_items)))
+        host = (parsed.hostname or "").lower()
+        connect_args: dict = {}
+        is_local = host in {"localhost", "127.0.0.1", "::1"}
+        if sslmode != "disable" and (not is_local or sslmode in {"require", "verify-ca", "verify-full"}):
+            connect_args["ssl_context"] = ssl.create_default_context()
+        return clean_url, connect_args
+
+    return url, {}
+
+
 def build_engine(database_url: str | None = None) -> Engine:
-    """Create a SQLAlchemy engine configured for SQLite or MySQL."""
-    url = database_url or Config.DATABASE_URL
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    """Create a SQLAlchemy engine configured for SQLite, Postgres/Supabase, or MySQL."""
+    raw_url = database_url or Config.DATABASE_URL
+    url, connect_args = _normalize_database_url(raw_url)
     engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True, future=True)
 
     if url.startswith("sqlite"):

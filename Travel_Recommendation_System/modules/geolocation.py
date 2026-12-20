@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Any, Iterable
 
 from PIL import ExifTags, Image
 
@@ -59,7 +59,7 @@ def extract_exif_gps_from_image(img: Image.Image) -> tuple[float | None, float |
             "E",
             "W",
         }:
-            return None
+            return None, None
         lat = _dms_to_decimal(lat_vals, str(lat_ref))
         lon = _dms_to_decimal(lon_vals, str(lon_ref))
         if lat is None or lon is None:
@@ -92,3 +92,21 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     a = min(1.0, max(0.0, a))
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return round(r * c, 2)
+
+
+def validate_coordinates(lat: Any, lon: Any) -> tuple[float, float] | None:
+    """Validate geographic coordinates: finite, in bounds (-90..90, -180..180), and non-(0,0)."""
+    if lat is None or lon is None or isinstance(lat, bool) or isinstance(lon, bool):
+        return None
+    try:
+        f_lat = float(lat)
+        f_lon = float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(f_lat) and math.isfinite(f_lon)):
+        return None
+    if not (-90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0):
+        return None
+    if abs(f_lat) < 1e-5 and abs(f_lon) < 1e-5:
+        return None
+    return round(f_lat, 6), round(f_lon, 6)

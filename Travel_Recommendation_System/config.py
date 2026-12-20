@@ -18,10 +18,16 @@ class Config:
 
     SECRET_KEY: str = os.environ.get("SECRET_KEY", "dev-travel-companion-secret-change-in-prod")
     TEMPLATES_AUTO_RELOAD: bool = not IS_VERCEL
-    DATABASE_URL: str = os.environ.get(
-        "DATABASE_URL",
-        f"sqlite:///{((_TMP_BASE / 'bharat_india_v2.db') if IS_VERCEL else (BASE_DIR / 'database' / 'bharat_india_v2.db')).as_posix()}",
+    DATABASE_URL: str = (
+        os.environ.get("DATABASE_URL")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("SUPABASE_DB_URL")
+        or f"sqlite:///{((_TMP_BASE / 'bharat_india_v2.db') if IS_VERCEL else (BASE_DIR / 'database' / 'bharat_india_v2.db')).as_posix()}"
     )
+
+    BLOB_READ_WRITE_TOKEN: str = os.environ.get("BLOB_READ_WRITE_TOKEN", "")
+    SUPABASE_URL: str = os.environ.get("SUPABASE_URL", "")
+    SUPABASE_KEY: str = os.environ.get("SUPABASE_KEY", "") or os.environ.get("SUPABASE_PUBLISHABLE_KEY", "")
 
     UPLOAD_FOLDER: Path = (_TMP_BASE / "uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
     DESTINATION_IMAGES_FOLDER: Path = BASE_DIR / "static" / "images" / "destinations"

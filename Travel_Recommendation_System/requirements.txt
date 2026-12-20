@@ -6,12 +6,5 @@ pillow==12.3.0
 requests==2.34.2
 python-dotenv==1.2.2
 google-genai==2.22.0
-
-# Optional local testing / offline dataset scripts (excluded to stay within Vercel 250MB bundle limit):
-# pytest==9.1.1
-# opencv-python-headless==5.0.0.93
-# numpy==2.5.1
-# torch==2.13.0
-# transformers==4.57.6
-# Optional MySQL production driver (uncomment when MySQL 8.0 Server is installed)
-# PyMySQL==1.1.1
+pg8000==1.31.8
+vercel-blob==0.6.5
