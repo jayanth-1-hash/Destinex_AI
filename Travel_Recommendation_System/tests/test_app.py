@@ -259,3 +259,496 @@ def test_clarification_confirm_and_friend_request_flow(client):
     assert b"Tirumala Sri Venkateswara Temple" in conf.data
     assert b"Japali Teertham" in conf.data
 
+
+def test_persistent_sessions_saved_destinations_and_analysis_metadata(tmp_path):
+    from database.models import AnalysisMetadata, AppSession, UserSavedDestination
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    db_file = tmp_path / "persist_test.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    upload_dir = tmp_path / "uploads"
+
+    app1 = create_app(
+        {
+            "TESTING": True,
+            "DATABASE_URL": db_url,
+            "UPLOAD_FOLDER": upload_dir,
+            "SECRET_KEY": "",
+        }
+    )
+    c1 = app1.test_client()
+
+    # Register & login persists in AppSession table
+    reg = c1.post(
+        "/register",
+        data={"username": "kiran", "email": "kiran@example.com", "password": "password123"},
+        follow_redirects=False,
+    )
+    assert reg.status_code == 302
+
+    # Save destinations in DB
+    save_res = c1.post("/api/saved", json={"destination_ids": [1, 18], "action": "add"})
+    assert save_res.status_code == 200
+    payload = save_res.get_json()
+    assert payload["authenticated"] is True
+    assert set(payload["saved_ids"]) == {"1", "18"}
+
+    # Remove one destination
+    del_res = c1.post("/api/saved", json={"destination_id": 1, "action": "remove"})
+    assert del_res.status_code == 200
+    assert del_res.get_json()["saved_ids"] == ["18"]
+
+    # Upload photo -> AnalysisMetadata persists in DB even if /tmp JSON & memory cache vanish
+    up = c1.post(
+        "/upload",
+        data={"photo": (_make_sample_png_bytes((90, 130, 170)), "coastal.png")},
+        content_type="multipart/form-data",
+        follow_redirects=False,
+    )
+    assert up.status_code == 302
+    analysis_id = int(up.headers["Location"].rstrip("/").split("/")[-1])
+
+    eng = create_engine(db_url)
+    SessionLocal = sessionmaker(bind=eng)
+    with SessionLocal() as db:
+        assert len(list(db.scalars(select(AppSession)).all())) >= 1
+        assert len(list(db.scalars(select(UserSavedDestination)).all())) == 1
+        meta_row = db.get(AnalysisMetadata, analysis_id)
+        assert meta_row is not None
+
+    # Simulate cold start with a fresh Flask app pointing at same DB and capture cookie
+    ck = c1.get_cookie(app1.config.get("SESSION_COOKIE_NAME", "session"))
+    assert ck is not None
+
+    app2 = create_app(
+        {
+            "TESTING": True,
+            "DATABASE_URL": db_url,
+            "UPLOAD_FOLDER": tmp_path / "other_uploads",
+            "SECRET_KEY": "",
+        }
+    )
+    c2 = app2.test_client()
+    c2.set_cookie(ck.key, ck.value)
+    dash = c2.get("/dashboard")
+    assert dash.status_code == 200
+    assert b"kiran" in dash.data
+
+    saved_after_restart = c2.get("/api/saved").get_json()
+    assert saved_after_restart["saved_ids"] == ["18"]
+
+
+def test_friend_profile_privacy_and_lifecycle(client):
+    # Create users with different privacy levels
+    client.post(
+        "/register",
+        data={"username": "priya", "email": "priya@example.com", "password": "password123"},
+        follow_redirects=True,
+    )
+    client.post(
+        "/profile",
+        data={"full_name": "Priya Nair", "home_city": "Kochi", "privacy_level": "private"},
+        follow_redirects=True,
+    )
+    client.get("/logout", follow_redirects=True)
+
+    client.post(
+        "/register",
+        data={"username": "vikram", "email": "vikram@example.com", "password": "password123"},
+        follow_redirects=True,
+    )
+    client.post(
+        "/profile",
+        data={"full_name": "Vikram Rao", "home_city": "Pune", "privacy_level": "public"},
+        follow_redirects=True,
+    )
+    client.post("/api/saved", json={"destination_id": 18, "action": "add"})
+    client.get("/logout", follow_redirects=True)
+
+    # Log in as asha (already friends with rahul via seed_data)
+    client.post(
+        "/login",
+        data={"identifier": "asha@travel.local", "password": "travel123"},
+        follow_redirects=True,
+    )
+
+    # Unknown friend returns 404
+    assert client.get("/friends/nonexistent_user_xyz").status_code == 404
+
+    # Connected friend rahul profile loads (HTTP 200)
+    rahul_res = client.get("/friends/rahul")
+    assert rahul_res.status_code == 200
+    assert b"rahul" in rahul_res.data
+    assert b"Remove Friend" in rahul_res.data
+
+    # Public non-friend vikram reveals saved places
+    vikram_res = client.get("/friends/vikram")
+    assert vikram_res.status_code == 200
+    assert b"Vikram Rao" in vikram_res.data
+    assert b"Taj Mahal" in vikram_res.data
+
+    # Private user priya hides details from non-friends
+    priya_res = client.get("/friends/priya")
+    assert priya_res.status_code == 200
+    assert b"Profile details are protected" in priya_res.data
+    assert b"Kochi" not in priya_res.data
+
+    # Send -> Cancel outgoing friend request lifecycle
+    send_res = client.post(
+        "/friends",
+        data={"action": "send", "identifier": "vikram"},
+        follow_redirects=True,
+    )
+    assert b"Friend request sent to vikram" in send_res.data
+    assert b"Cancel" in send_res.data
+
+    from database.models import User, UserConnection
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    eng = create_engine(client.application.config["DATABASE_URL"])
+    with sessionmaker(bind=eng)() as db:
+        asha_u = db.scalar(select(User).where(User.username == "asha"))
+        vikram_u = db.scalar(select(User).where(User.username == "vikram"))
+        pending_conn = db.scalar(
+            select(UserConnection).where(
+                UserConnection.requester_id == asha_u.id,
+                UserConnection.addressee_id == vikram_u.id,
+                UserConnection.status == "pending",
+            )
+        )
+        assert pending_conn is not None
+        conn_id = pending_conn.id
+
+    cancel_res = client.post(
+        "/friends",
+        data={"action": "cancel", "connection_id": str(conn_id)},
+        follow_redirects=True,
+    )
+    assert b"Friend request cancelled" in cancel_res.data
+
+    # Remove friend rahul -> verify removed
+    with sessionmaker(bind=eng)() as db:
+        rahul_u = db.scalar(select(User).where(User.username == "rahul"))
+        rahul_id = rahul_u.id
+    rem_res = client.post(
+        "/friends",
+        data={"action": "remove", "target_user_id": str(rahul_id)},
+        follow_redirects=True,
+    )
+    assert b"Removed rahul from your travel circle" in rem_res.data
+
+
+def test_vercel_blob_upload_and_postgres_url_normalization(monkeypatch, client):
+    from types import SimpleNamespace
+    from database.db_connection import _normalize_database_url
+    from database.models import UploadedImage
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    # Test Postgres/Supabase URL normalization for pg8000
+    norm_url, c_args = _normalize_database_url(
+        "postgres://postgres.ref:pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=true"
+    )
+    assert norm_url.startswith("postgresql+pg8000://")
+    assert "sslmode=" not in norm_url
+    assert "pgbouncer=" not in norm_url
+    assert "ssl_context" in c_args
+
+    # Test Blob storage upload flow
+    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "vercel_blob_rw_test_token")
+    uploaded_calls = []
+
+    def fake_put_blob(pathname, data, *, access, content_type=None, add_random_suffix=False, **kwargs):
+        uploaded_calls.append((pathname, len(data), access, content_type))
+        return SimpleNamespace(url="https://destinex-test.public.blob.vercel-storage.com/uploads/sample.png")
+
+    import vercel.blob.sync as vercel_blob_sync
+    monkeypatch.setattr(vercel_blob_sync, "put_blob", fake_put_blob)
+
+    client.post(
+        "/login",
+        data={"identifier": "asha@travel.local", "password": "travel123"},
+        follow_redirects=True,
+    )
+    up = client.post(
+        "/upload",
+        data={"photo": (_make_sample_png_bytes((40, 140, 200)), "blob_test.png")},
+        content_type="multipart/form-data",
+        follow_redirects=False,
+    )
+    assert up.status_code == 302
+    assert len(uploaded_calls) == 1
+    assert uploaded_calls[0][2] == "public"
+
+    eng = create_engine(client.application.config["DATABASE_URL"])
+    with sessionmaker(bind=eng)() as db:
+        last_img = db.scalars(select(UploadedImage).order_by(UploadedImage.id.desc())).first()
+        assert last_img is not None
+        assert last_img.file_path == "https://destinex-test.public.blob.vercel-storage.com/uploads/sample.png"
+
+
+def test_ui_contrast_headings_chatbot_auth_and_mobile_tap_targets():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    style_css = (root / "static" / "css" / "style.css").read_text(encoding="utf-8")
+    journey_css = (root / "static" / "css" / "journey.css").read_text(encoding="utf-8")
+    chatbot_css = (root / "static" / "css" / "chatbot.css").read_text(encoding="utf-8")
+    chatbot_js = (root / "static" / "js" / "chatbot.js").read_text(encoding="utf-8")
+    dashboard_html = (root / "templates" / "dashboard.html").read_text(encoding="utf-8")
+
+    # Contrast & accessibility tokens
+    assert "--ink-muted: #435565;" in style_css
+    assert "--veg: #166534;" in style_css
+    # Mobile tap targets >= 44px
+    assert "min-width: 44px;" in style_css and "min-height: 44px;" in style_css
+    assert "min-width: 44px;" in chatbot_css and "min-height: 44px;" in chatbot_css
+    assert "width: 44px;" in journey_css and "height: 44px;" in journey_css
+    # Dashboard headings not trapped in reveal-on-scroll
+    assert '<section class="section-block reveal-on-scroll">' not in dashboard_html
+    assert ".saas-head.reveal-on-scroll" in journey_css
+    # Chatbot auto-minimizes on auth pages
+    assert "isAuthPage" in chatbot_js
+    assert "closePanel()" in chatbot_js
+
+
+def test_regression_palolem_and_kodandarama_geocoding_and_retry(monkeypatch, client):
+    from database.models import UploadedImage
+    from modules.geolocation import validate_coordinates
+    from modules.place_enrichment import _NON_HOTEL_RE, _is_visitable_attraction
+    import modules.ai_recognition as ai_rec
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    assert validate_coordinates(15.0093, 74.0242) == (15.0093, 74.0242)
+    assert validate_coordinates(0.0, 0.0) is None
+    assert validate_coordinates(95.0, 74.0) is None
+    assert validate_coordinates(15.0, 190.0) is None
+    assert validate_coordinates("bad", 74.0) is None
+    assert _NON_HOTEL_RE.search("Tiffin Hotel")
+    assert _NON_HOTEL_RE.search("Boys Hostel")
+    assert not _is_visitable_attraction("Konkuduru", "Konkuduru is a village in Kakinada district.", "")
+    assert _is_visitable_attraction("Kodandarama Temple", "Kodandarama Temple is a Hindu temple in Gollala Mamidada.", "")
+
+    client.post(
+        "/login",
+        data={"identifier": "asha@travel.local", "password": "travel123"},
+        follow_redirects=True,
+    )
+
+    # Case 1: Palolem Beach, Goa (no EXIF, outside 50-place DB)
+    monkeypatch.setattr(
+        ai_rec,
+        "_recognize_worldwide_with_gemini",
+        lambda *a, **kw: (
+            {
+                "identified": True,
+                "uncertain": False,
+                "landmark_name": "Palolem Beach",
+                "city": "Canacona",
+                "district": "South Goa",
+                "state": "Goa",
+                "country": "India",
+                "is_india": True,
+                "confidence": 0.90,
+            },
+            "Gemini (gemini-2.5-flash)",
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        ai_rec,
+        "_verify_place_online",
+        lambda *a, **kw: {
+            "verified": True,
+            "verification_status": "VERIFIED",
+            "coordinate_precision": "exact",
+            "geo": {"lat": 15.0093, "lon": 74.0242, "city": "Canacona", "district": "Kushavati", "state": "Goa", "country": "India"},
+            "wiki_title": "Palolem Beach",
+            "wiki_url": "https://en.wikipedia.org/wiki/Palolem_Beach",
+            "wiki_extract": "Palolem Beach is in Canacona in Goa, India.",
+            "wikidata_url": "",
+            "wikivoyage_url": "",
+            "thumb": "",
+        },
+    )
+    monkeypatch.setattr(
+        ai_rec,
+        "enrich_location_bundle",
+        lambda *a, **kw: {
+            "attractions": [
+                {
+                    "name": "Butterfly Beach",
+                    "category": "Natural Attraction",
+                    "description": "Scenic cove near Palolem.",
+                    "distance_km": 2.4,
+                    "latitude": 15.025,
+                    "longitude": 74.011,
+                    "image_url": "",
+                    "source": "Wikipedia",
+                }
+            ],
+            "hotels": [
+                {
+                    "name": "Palolem Beach Resort",
+                    "category": "Resort",
+                    "stars": None,
+                    "rating": None,
+                    "rating_scale": None,
+                    "review_count": None,
+                    "rating_source": None,
+                    "review_summary": None,
+                    "address": "Canacona, Goa",
+                    "distance_km": 0.5,
+                    "distance_note": "straight-line",
+                    "amenities": ["Wi-Fi"],
+                    "website": "",
+                    "phone": "",
+                    "price_tier": None,
+                    "image_url": "",
+                    "image_credit": "",
+                    "lat": 15.011,
+                    "lon": 74.023,
+                    "source": "OpenStreetMap",
+                }
+            ],
+            "transport": {
+                "is_island": False,
+                "categories": [
+                    {
+                        "key": "rail",
+                        "heading": "Nearby Railway Stations",
+                        "items": [{"name": "Canacona Station", "lat": 15.002, "lon": 74.041, "distance_km": 2.1, "category": "Railway Station", "address": "Canacona"}],
+                    }
+                ],
+            },
+            "status": {"attractions": "ok", "hotels": "ok", "transport": "ok"},
+        },
+    )
+
+    p_up = client.post(
+        "/upload",
+        data={"photo": (_make_sample_png_bytes((20, 110, 180)), "palolem.png")},
+        content_type="multipart/form-data",
+        follow_redirects=False,
+    )
+    assert p_up.status_code == 302
+    p_page = client.get(p_up.headers["Location"])
+    assert p_page.status_code == 200
+    assert b"Palolem Beach" in p_page.data
+    assert b"15.0093, 74.0242" in p_page.data
+    assert b"Butterfly Beach" in p_page.data
+    assert b"Palolem Beach Resort" in p_page.data
+    assert b"Canacona Station" in p_page.data
+    assert b"Exact Coords" in p_page.data
+
+    # Case 2: Kodandarama Temple -> first INFO_ONLY (coords missing, must NOT say Online Geo Verified!),
+    # then retry-enrichment resolves coordinates & nearby spots WITHOUT re-running Gemini!
+    gemini_calls = {"n": 0}
+
+    def _kod_gemini(*a, **kw):
+        gemini_calls["n"] += 1
+        return (
+            {
+                "identified": True,
+                "uncertain": False,
+                "landmark_name": "Kodandarama Temple",
+                "city": "Gollala Mamidada",
+                "district": "Kakinada",
+                "state": "Andhra Pradesh",
+                "country": "India",
+                "is_india": True,
+                "confidence": 0.98,
+            },
+            "Gemini (gemini-2.5-flash)",
+            None,
+        )
+
+    verify_phase = {"step": 1}
+
+    def _kod_verify(*a, **kw):
+        if verify_phase["step"] == 1:
+            return {
+                "verified": False,
+                "verification_status": "INFO_ONLY",
+                "coordinate_precision": "none",
+                "geo": None,
+                "wiki_title": "Kodandarama Temple, Gollala Mamidada",
+                "wiki_url": "https://en.wikipedia.org/wiki/Kodandarama_Temple,_Gollala_Mamidada",
+                "wiki_extract": "Kodandarama Temple is a Hindu temple located in Gollala Mamidada.",
+                "wikidata_url": "",
+                "wikivoyage_url": "",
+                "thumb": "",
+            }
+        return {
+            "verified": True,
+            "verification_status": "VERIFIED",
+            "coordinate_precision": "exact",
+            "geo": {"lat": 16.938222, "lon": 82.073778, "city": "Gollala Mamidada", "district": "Kakinada", "state": "Andhra Pradesh", "country": "India"},
+            "wiki_title": "Kodandarama Temple, Gollala Mamidada",
+            "wiki_url": "https://en.wikipedia.org/wiki/Kodandarama_Temple,_Gollala_Mamidada",
+            "wiki_extract": "Kodandarama Temple is a Hindu temple located in Gollala Mamidada.",
+            "wikidata_url": "",
+            "wikivoyage_url": "",
+            "thumb": "",
+        }
+
+    monkeypatch.setattr(ai_rec, "_recognize_worldwide_with_gemini", _kod_gemini)
+    monkeypatch.setattr(ai_rec, "_verify_place_online", _kod_verify)
+    monkeypatch.setattr("app._verify_place_online", _kod_verify)
+    monkeypatch.setattr(
+        "app.enrich_location_bundle",
+        lambda *a, **kw: {
+            "attractions": [{"name": "Biccavolu", "category": "Historical Monument", "description": "Eastern Chalukya temples.", "distance_km": 9.1, "latitude": 16.96, "longitude": 82.05, "image_url": "", "source": "Wikipedia"}],
+            "hotels": [{"name": "Venky Residency", "category": "Hotel", "address": "Kakinada", "distance_km": 11.2, "distance_note": "straight-line", "amenities": [], "website": "", "phone": "", "image_url": "", "lat": 16.95, "lon": 82.12, "source": "OpenStreetMap"}],
+            "transport": {"is_island": False, "categories": [{"key": "rail", "heading": "Nearby Railway Stations", "items": [{"name": "Anaparti Railway Station", "lat": 16.94, "lon": 81.95, "distance_km": 12.6, "category": "Railway Station", "address": "Anaparti"}]}]},
+            "status": {"attractions": "ok", "hotels": "ok", "transport": "ok"},
+        },
+    )
+
+    k_up = client.post(
+        "/upload",
+        data={"photo": (_make_sample_png_bytes((150, 90, 60)), "kodandarama.png")},
+        content_type="multipart/form-data",
+        follow_redirects=False,
+    )
+    k_loc = k_up.headers["Location"]
+    k_id = int(k_loc.rstrip("/").split("/")[-1])
+    k_page1 = client.get(k_loc)
+    assert k_page1.status_code == 200
+    assert b"Online Geo Verified" not in k_page1.data
+    assert b"Geo Coordinates" in k_page1.data and b"Unavailable" in k_page1.data
+    assert b"Retry Location" in k_page1.data
+    assert gemini_calls["n"] == 1
+
+    # Now retry enrichment -> resolves coordinates WITHOUT calling Gemini again
+    verify_phase["step"] = 2
+    retry_res = client.post(f"/recommendations/{k_id}/retry-enrichment", follow_redirects=True)
+    assert retry_res.status_code == 200
+    assert gemini_calls["n"] == 1
+    assert b"16.9382, 82.0738" in retry_res.data
+    assert b"Biccavolu" in retry_res.data
+    assert b"Venky Residency" in retry_res.data
+    assert b"Exact Coords" in retry_res.data
+
+    # Legacy missing upload path shows explicit unavailable placeholder + re-upload button
+    eng = create_engine(client.application.config["DATABASE_URL"])
+    with sessionmaker(bind=eng)() as db:
+        up_row = db.scalars(select(UploadedImage).order_by(UploadedImage.id.desc())).first()
+        up_row.file_path = "/static/uploads/missing_ephemeral_file.jpg"
+        db.commit()
+    broken_page = client.get(k_loc)
+    assert broken_page.status_code == 200
+    assert b"Original uploaded photo is unavailable" in broken_page.data
+    assert b"Re-upload Photo" in broken_page.data
+
+
+def test_50_image_verification_suite(tmp_path):
+    from tests.run_50_image_suite import run_50_image_suite
+
+    results = run_50_image_suite(tmp_path)
+    assert len(results) == 50
+    failed = [r for r in results if not r["passed"]]
+    assert not failed, f"Failed cases in 50-image suite: {failed}"

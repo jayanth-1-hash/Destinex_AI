@@ -241,8 +241,8 @@ function initScrollReveals() {
       }
     });
   };
-  items.forEach((el, idx) => {
-    el.style.setProperty("--reveal-delay", `${Math.min((idx % 4) * 40, 120)}ms`);
+  items.forEach((el) => {
+    el.style.setProperty("--reveal-delay", "0ms");
     io.observe(el);
   });
   checkAboveOrNearFold();
@@ -250,21 +250,57 @@ function initScrollReveals() {
 }
 
 function initImageFallbacks() {
+  const applyFallback = (img) => {
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains("card-img")) return;
+    const wrap = img.closest(".card-img-wrap");
+    if (!wrap) return;
+    wrap.classList.remove("is-img-loading");
+    if (wrap.querySelector(".img-placeholder")) return;
+    img.hidden = true;
+    const box = document.createElement("div");
+    box.className = "img-placeholder";
+    if (img.dataset.uploadedPhoto === "true") {
+      const text = document.createElement("span");
+      text.textContent = "Original uploaded photo is unavailable";
+      const link = document.createElement("a");
+      link.className = "btn btn-secondary";
+      link.href = img.dataset.reuploadUrl || "/upload";
+      link.textContent = "Re-upload Photo";
+      link.style.marginTop = "8px";
+      box.appendChild(text);
+      box.appendChild(link);
+    } else {
+      box.textContent = img.alt ? `${img.alt} — photo unavailable` : "Photo unavailable";
+    }
+    wrap.appendChild(box);
+  };
+
   document.addEventListener(
     "error",
+    (e) => applyFallback(e.target),
+    true,
+  );
+  document.addEventListener(
+    "load",
     (e) => {
       const img = e.target;
-      if (!(img instanceof HTMLImageElement) || !img.classList.contains("card-img")) return;
-      const wrap = img.closest(".card-img-wrap");
-      if (!wrap || wrap.querySelector(".img-placeholder")) return;
-      img.hidden = true;
-      const box = document.createElement("div");
-      box.className = "img-placeholder";
-      box.textContent = img.alt ? `${img.alt} — photo unavailable` : "Photo unavailable";
-      wrap.appendChild(box);
+      if (img instanceof HTMLImageElement && img.classList.contains("card-img")) {
+        img.closest(".card-img-wrap")?.classList.remove("is-img-loading");
+      }
     },
     true,
   );
+
+  document.querySelectorAll("img.card-img").forEach((img) => {
+    const wrap = img.closest(".card-img-wrap");
+    if (!img.complete) {
+      wrap?.classList.add("is-img-loading");
+    } else if (img.naturalWidth === 0) {
+      applyFallback(img);
+    } else {
+      wrap?.classList.remove("is-img-loading");
+    }
+  });
 }
 
 function initCountUps() {
@@ -336,10 +372,12 @@ function initDirectoryControls() {
   const search = get("directorySearch");
   const toggle = get("toggleAllCardsBtn");
   const savedLink = document.querySelector(".saved");
-  const key = "bharat.saved." + document.body.dataset.account;
+  const accountId = document.body.dataset.account || "guest";
+  const isAuthenticatedAccount = accountId !== "guest";
+  const key = "bharat.saved." + accountId;
   let saved = new Set();
   try {
-    saved = new Set(JSON.parse(localStorage.getItem(key) || "[]"));
+    saved = new Set(JSON.parse(localStorage.getItem(key) || "[]").map(String));
   } catch {}
   let region = "All",
     expanded = false;
@@ -412,20 +450,77 @@ function initDirectoryControls() {
     get("nothing").hidden = get("reset").hidden = !!count;
     get("nothing").textContent =
       onlySaved && !saved.size
-        ? "Tap a heart on any destination to save it in this browser."
+        ? isAuthenticatedAccount
+          ? "Tap a heart on any destination to save it to your account."
+          : "Tap a heart on any destination to save it in this browser."
         : "No destinations match that search. Try another place or region.";
+  }
+
+  async function syncSavedFromServer() {
+    if (!isAuthenticatedAccount) return;
+    try {
+      const localList = [...saved];
+      let guestList = [];
+      try {
+        guestList = JSON.parse(localStorage.getItem("bharat.saved.guest") || "[]").map(String);
+      } catch {}
+      const toMerge = [...new Set([...localList, ...guestList])].filter((v) => /^\d+$/.test(v));
+      let data;
+      if (toMerge.length) {
+        const res = await fetch("/api/saved", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ destination_ids: toMerge, action: "add" }),
+        });
+        data = await res.json();
+        try {
+          localStorage.removeItem("bharat.saved.guest");
+        } catch {}
+      } else {
+        const res = await fetch("/api/saved");
+        data = await res.json();
+      }
+      if (data && data.ok && data.authenticated && Array.isArray(data.saved_ids)) {
+        saved = new Set(data.saved_ids.map(String));
+        try {
+          localStorage.setItem(key, JSON.stringify([...saved]));
+        } catch {}
+        render();
+      }
+    } catch {}
   }
 
   cards.forEach(
     (card) =>
-      (card.querySelector("button").onclick = () => {
-        const id = card.dataset.key;
-        if (saved.has(id)) saved.delete(id);
+      (card.querySelector("button").onclick = async () => {
+        const id = String(card.dataset.key);
+        const removing = saved.has(id);
+        if (removing) saved.delete(id);
         else saved.add(id);
         try {
           localStorage.setItem(key, JSON.stringify([...saved]));
         } catch {}
         render();
+        if (isAuthenticatedAccount) {
+          try {
+            const res = await fetch("/api/saved", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                destination_id: id,
+                action: removing ? "remove" : "add",
+              }),
+            });
+            const data = await res.json();
+            if (data && data.ok && Array.isArray(data.saved_ids)) {
+              saved = new Set(data.saved_ids.map(String));
+              try {
+                localStorage.setItem(key, JSON.stringify([...saved]));
+              } catch {}
+              render();
+            }
+          } catch {}
+        }
       }),
   );
   pills.forEach(
@@ -460,6 +555,7 @@ function initDirectoryControls() {
     navigate();
   };
   navigate();
+  syncSavedFromServer();
 
   const scenes = [...document.querySelectorAll(".scene")];
   const dots = [...document.querySelectorAll(".dots button")];
@@ -512,157 +608,6 @@ function initDietFilters() {
   });
 }
 
-function initDropzone() {
-  const dropzone = document.getElementById("photoDropzone");
-  const fileInput = document.getElementById("photoInput");
-  const preview = document.getElementById("photoPreview");
-  const label = document.getElementById("dropzoneLabel");
-  if (!dropzone || !fileInput) return;
-
-  const clear = document.getElementById("clearPhoto");
-  const url = document.getElementById("image_url");
-  const form = fileInput.form;
-  const submit = form.querySelector('[type="submit"]');
-  const scanOverlay = document.getElementById("aiScanOverlay");
-  const scanPreviewImg = document.getElementById("scanPreviewImg");
-  const initialLabel = label.textContent;
-
-  dropzone.onclick = (event) => {
-    if (event.target !== fileInput) fileInput.click();
-  };
-  dropzone.onkeydown = (event) => {
-    if (["Enter", " "].includes(event.key)) {
-      event.preventDefault();
-      fileInput.click();
-    }
-  };
-  clear.onclick = () => {
-    fileInput.value = "";
-    preview.hidden = clear.hidden = true;
-    preview.removeAttribute("src");
-    label.textContent = initialLabel;
-    url.disabled = false;
-    dropzone.focus();
-  };
-  function selectPhoto() {
-    const file = fileInput.files[0];
-    if (!file) return clear.click();
-    if (
-      !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
-      file.size > 10485760
-    ) {
-      clear.click();
-      label.textContent = "Choose a JPG, PNG or WebP under 10 MB.";
-      return;
-    }
-    clear.hidden = false;
-    url.disabled = true;
-    url.setCustomValidity("");
-    showPreview(file, preview, label);
-  }
-  url.oninput = () => url.setCustomValidity("");
-  form.onsubmit = (event) => {
-    if (!fileInput.files.length && !url.value.trim()) {
-      event.preventDefault();
-      url.setCustomValidity("Choose a photo or enter an image link.");
-      url.reportValidity();
-      return;
-    }
-    submit.textContent = "Analyzing photo…";
-    submit.disabled = true;
-    if (scanOverlay) {
-      if (scanPreviewImg) {
-        if (preview && !preview.hidden && preview.src) {
-          scanPreviewImg.src = preview.src;
-          scanPreviewImg.hidden = false;
-        } else if (url.value.trim()) {
-          scanPreviewImg.src = url.value.trim();
-          scanPreviewImg.hidden = false;
-        } else {
-          scanPreviewImg.hidden = true;
-        }
-      }
-      scanOverlay.hidden = false;
-    }
-  };
-  window.addEventListener("pageshow", () => {
-    submit.disabled = false;
-    submit.textContent = "Identify location";
-    if (scanOverlay) scanOverlay.hidden = true;
-  });
-
-  fileInput.onchange = selectPhoto;
-
-  ["dragenter", "dragover"].forEach((evt) => {
-    dropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      dropzone.classList.add("drag-over");
-    });
-  });
-
-  ["dragleave", "drop"].forEach((evt) => {
-    dropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      dropzone.classList.remove("drag-over");
-    });
-  });
-
-  dropzone.addEventListener("drop", (e) => {
-    const files = e.dataTransfer?.files;
-    if (files && files.length > 0) {
-      fileInput.files = files;
-      selectPhoto();
-    }
-  });
-}
-
-function showPreview(file, previewEl, labelEl) {
-  if (labelEl) labelEl.textContent = `Selected: ${file.name}`;
-  if (!previewEl) return;
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    previewEl.src = ev.target.result;
-    previewEl.hidden = false;
-  };
-  reader.readAsDataURL(file);
-}
-
-function initLocationToggle() {
-  const btn = document.getElementById("useGpsBtn");
-  const latField = document.getElementById("browserLat");
-  const lonField = document.getElementById("browserLon");
-  const statusEl = document.getElementById("gpsStatus");
-  if (!btn || !latField || !lonField) return;
-
-  btn.addEventListener("click", () => {
-    if (latField.value) {
-      latField.value = lonField.value = "";
-      statusEl.textContent = "Location removed.";
-      btn.textContent = "Attach my location";
-      return;
-    }
-    if (!navigator.geolocation) {
-      if (statusEl) statusEl.textContent = "Browser GPS is unavailable.";
-      return;
-    }
-    if (statusEl) statusEl.textContent = "Detecting location…";
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        btn.textContent = "Remove location";
-        latField.value = pos.coords.latitude.toFixed(6);
-        lonField.value = pos.coords.longitude.toFixed(6);
-        if (statusEl)
-          statusEl.textContent = `GPS attached (${latField.value}, ${lonField.value})`;
-      },
-      () => {
-        if (statusEl)
-          statusEl.textContent = "Location declined — visual AI still works.";
-      },
-      { timeout: 6000 },
-    );
-  });
-}
-
 function initTabs() {
   const buttons = document.querySelectorAll("[data-tab-target]");
   const panels = document.querySelectorAll(".tab-panel");
@@ -712,8 +657,12 @@ function initChartSwitchers() {
 function makeMarkerIcon(pt) {
   let color = "#0F766E";
   const idStr = String(pt.id || "");
-  if (idStr === "dynamic-primary" || idStr === "primary" || pt.score !== undefined) {
+  if (pt.is_primary || idStr === "dynamic-primary" || idStr === "primary" || pt.score !== undefined) {
     color = "#F59E0B";
+  } else if (idStr.startsWith("hotel-")) {
+    color = "#4F46E5";
+  } else if (idStr.startsWith("transit-")) {
+    color = "#334155";
   }
   return L.divIcon({
     className: "",
@@ -738,13 +687,27 @@ function initLeafletMap() {
   } catch {
     points = [];
   }
+  points = points.filter((pt) => {
+    const lat = Number(pt?.lat);
+    const lon = Number(pt?.lon);
+    return (
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lon >= -180 &&
+      lon <= 180 &&
+      (Math.abs(lat) > 1e-5 || Math.abs(lon) > 1e-5)
+    );
+  });
   if (!points.length) {
     mapEl.textContent = "No verified coordinates available to plot on the map yet.";
     return;
   }
 
   const first = points[0];
-  const map = L.map(mapEl).setView([first.lat, first.lon], 10);
+  const initialZoom = points.length === 1 ? 13 : 10;
+  const map = L.map(mapEl).setView([Number(first.lat), Number(first.lon)], initialZoom);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 18,
     attribution: "&copy; OpenStreetMap contributors",
@@ -752,21 +715,24 @@ function initLeafletMap() {
 
   const bounds = [];
   points.forEach((pt, idx) => {
-    const marker = L.marker([pt.lat, pt.lon], { icon: makeMarkerIcon(pt) }).addTo(map);
+    const lat = Number(pt.lat);
+    const lon = Number(pt.lon);
+    const marker = L.marker([lat, lon], { icon: makeMarkerIcon(pt) }).addTo(map);
+    const catLine = pt.category ? `<br><span style="color:#435565;font-size:0.78rem;">${escapeHtml(pt.category)}</span>` : "";
     const label =
       pt.distance_km !== undefined && pt.distance_km !== null
-        ? `<strong>${escapeHtml(pt.name)}</strong><br><span style="color:#64748B;">${pt.distance_km} km away</span>`
-        : `<strong>${escapeHtml(pt.name)}</strong>${pt.score ? `<br><span style="color:#0F766E;font-weight:600;">Match: ${pt.score}%</span>` : ""}`;
+        ? `<strong>${escapeHtml(pt.name)}</strong>${catLine}<br><span style="color:#435565;">${pt.distance_km} km away</span>`
+        : `<strong>${escapeHtml(pt.name)}</strong>${catLine}${pt.score ? `<br><span style="color:#0F766E;font-weight:600;">Match: ${pt.score}%</span>` : ""}`;
     const linkHtml = pt.url
       ? `<br><a style="color:#0F766E;font-weight:600;" href="${pt.url}">Open place &rarr;</a>`
       : "";
     marker.bindPopup(label + linkHtml);
     if (idx === 0) marker.openPopup();
-    bounds.push([pt.lat, pt.lon]);
+    bounds.push([lat, lon]);
   });
 
   if (bounds.length > 1) {
-    map.fitBounds(bounds, { padding: [36, 36] });
+    map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
   }
 }
 
