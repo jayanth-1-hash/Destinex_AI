@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import threading
 import time
 from typing import Any
+from urllib.parse import unquote
 
 from flask import (
     Flask,
@@ -39,11 +41,14 @@ from database.models import (
     UploadedImage,
     User,
     UserActivity,
+    UserLoginLog,
+    UserProfile,
     UserSavedDestination,
+    UserSearchLog,
 )
 from database.seed_data import seed_database
 from modules.ai_recognition import _verify_place_online, identify_destination
-from modules.cloud_storage import resolve_or_recover_upload_path
+from modules.cloud_storage import is_blob_storage_configured, resolve_or_recover_upload_path
 from modules.geolocation import validate_coordinates
 from modules.session_store import DatabaseSessionInterface, PersistentChatbotSessionStore
 from modules.authentication import (
@@ -98,6 +103,96 @@ def _parse_optional_float(raw: str | None) -> float | None:
         return float(raw.strip())
     except ValueError:
         return None
+
+
+def _extract_request_geo(fallback_city: str = "") -> dict[str, Any]:
+    """Extract client IP and best-available geographical context (Vercel headers, browser GPS, or home city)."""
+    fwd_for = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    ip_addr = fwd_for or (request.remote_addr or "127.0.0.1")
+
+    city = unquote((request.headers.get("X-Vercel-IP-City") or "").strip())
+    region = unquote((request.headers.get("X-Vercel-IP-Country-Region") or "").strip())
+    country = unquote((request.headers.get("X-Vercel-IP-Country") or "").strip())
+    lat = _parse_optional_float(request.headers.get("X-Vercel-IP-Latitude"))
+    lon = _parse_optional_float(request.headers.get("X-Vercel-IP-Longitude"))
+
+    b_lat = _parse_optional_float(request.form.get("browser_lat") if request.form else None)
+    b_lon = _parse_optional_float(request.form.get("browser_lon") if request.form else None)
+    source = "local"
+    if b_lat is not None and b_lon is not None:
+        lat, lon = b_lat, b_lon
+        source = "browser-gps"
+    elif city or country:
+        source = "vercel-geo"
+    elif (fallback_city or "").strip():
+        city = fallback_city.strip()
+        source = "profile-city"
+
+    return {
+        "ip_address": ip_addr[:64],
+        "city": city[:120],
+        "region": region[:120],
+        "country": country[:100],
+        "latitude": lat,
+        "longitude": lon,
+        "location_source": source,
+        "user_agent": (request.headers.get("User-Agent") or "")[:255],
+    }
+
+
+def _record_login_event(
+    db,
+    *,
+    user_id: int | None,
+    identifier: str,
+    status: str,
+    fallback_city: str = "",
+) -> None:
+    geo = _extract_request_geo(fallback_city=fallback_city)
+    db.add(
+        UserLoginLog(
+            user_id=user_id,
+            identifier=(identifier or "")[:160],
+            status=status[:32],
+            ip_address=geo["ip_address"],
+            city=geo["city"],
+            region=geo["region"],
+            country=geo["country"],
+            latitude=geo["latitude"],
+            longitude=geo["longitude"],
+            location_source=geo["location_source"],
+            user_agent=geo["user_agent"],
+        )
+    )
+    db.flush()
+
+
+def _record_search_event(
+    db,
+    *,
+    user_id: int | None,
+    search_type: str,
+    query_text: str,
+    region_filter: str = "",
+    location_label: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+) -> None:
+    clean_query = (query_text or "").strip()
+    if not clean_query:
+        return
+    db.add(
+        UserSearchLog(
+            user_id=user_id,
+            search_type=(search_type or "directory")[:48],
+            query_text=clean_query[:300],
+            region_filter=(region_filter or "")[:64],
+            location_label=(location_label or "")[:160],
+            latitude=lat,
+            longitude=lon,
+        )
+    )
+    db.flush()
 
 
 _META_LOCK = threading.Lock()
@@ -259,6 +354,54 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             pass
         return redirect(remote_url, code=302)
 
+    def _render_brand_icon_bytes(size: int = 64, as_ico: bool = False) -> bytes:
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+
+        s = max(16, min(512, int(size)))
+        img = Image.new("RGBA", (s, s), (16, 42, 67, 255))
+        draw = ImageDraw.Draw(img)
+        pad = max(2, s // 8)
+        draw.ellipse([pad, pad, s - pad, s - pad], fill=(15, 118, 110, 255))
+        cx, cy = s // 2, s // 2
+        r_dot = max(2, s // 7)
+        draw.polygon(
+            [(cx, pad + 2), (s - pad - 2, cy), (cx, s - pad - 2), (pad + 2, cy)],
+            outline=(245, 158, 11, 255),
+        )
+        draw.ellipse([cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot], fill=(245, 158, 11, 255))
+        buf = BytesIO()
+        if as_ico:
+            img.save(buf, format="ICO", sizes=[(32, 32), (16, 16)])
+        else:
+            img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    @app.route("/static/brand/<path:filename>")
+    def static_brand_fallback(filename: str):
+        safe_name = Path(filename).name
+        brand_dir = BASE_DIR / "static" / "brand"
+        target = brand_dir / safe_name
+        if target.is_file():
+            ctype = "image/svg+xml" if safe_name.endswith(".svg") else "image/png"
+            return send_from_directory(brand_dir, safe_name, mimetype=ctype, max_age=86400)
+        size_map = {
+            "destinex-mark-16.png": 16,
+            "destinex-mark-32.png": 32,
+            "apple-touch-icon.png": 180,
+            "icon-192.png": 192,
+            "icon-512.png": 512,
+            "destinex-logo-dark.png": 128,
+            "destinex-logo-light.png": 128,
+        }
+        if safe_name in size_map:
+            return Response(
+                _render_brand_icon_bytes(size_map[safe_name]),
+                mimetype="image/png",
+                headers={"Cache-Control": "public, max-age=86400, s-maxage=86400"},
+            )
+        abort(404)
+
     @app.route("/static/favicon.ico")
     def static_favicon_fallback():
         ico_path = BASE_DIR / "static" / "favicon.ico"
@@ -269,7 +412,11 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             return send_from_directory(
                 BASE_DIR / "static" / "brand", "destinex-mark-32.png", mimetype="image/png", max_age=86400
             )
-        abort(404)
+        return Response(
+            _render_brand_icon_bytes(32, as_ico=True),
+            mimetype="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400, s-maxage=86400"},
+        )
 
     db_url = app.config.get("DATABASE_URL", Config.DATABASE_URL)
     if db_url != Config.DATABASE_URL:
@@ -355,6 +502,13 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 if err:
                     flash(err, "error")
                     return render_template("register.html"), 400
+                _record_login_event(
+                    db,
+                    user_id=user.id,
+                    identifier=user.username,
+                    status="register",
+                    fallback_city=home_city,
+                )
                 session["user_id"] = user.id
                 flash(f"Welcome, {user.username}! Start by uploading a travel photo.", "success")
                 next_url = request.args.get("next") or request.form.get("next")
@@ -388,6 +542,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 user = authenticate_user(db, identifier, password)
                 if not user:
                     record_admin_failure(client_key)
+                    _record_login_event(
+                        db,
+                        user_id=None,
+                        identifier=identifier,
+                        status="failed",
+                    )
                     flash("Invalid username/email or password.", "error")
                     return render_template("login.html"), 401
 
@@ -397,6 +557,14 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     return render_template("login.html"), 403
 
                 clear_admin_failures(client_key)
+                user_home_city = user.profile.home_city if user.profile else ""
+                _record_login_event(
+                    db,
+                    user_id=user.id,
+                    identifier=user.username,
+                    status="success",
+                    fallback_city=user_home_city,
+                )
                 session["user_id"] = user.id
 
                 if user.role == "admin":
@@ -450,8 +618,18 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     target_id = analysis.confirmed_destination_id or analysis.predicted_destination_id
                     if target_id:
                         dest = db.get(Destination, target_id)
+                display_url = up.file_path
+                if not available and up.thumbnail_data:
+                    display_url = url_for("serve_upload_photo", upload_id=up.id)
+                    available = True
                 recent_items.append(
-                    {"upload": up, "analysis": analysis, "destination": dest, "photo_unavailable": not available}
+                    {
+                        "upload": up,
+                        "display_url": display_url,
+                        "analysis": analysis,
+                        "destination": dest,
+                        "photo_unavailable": not available,
+                    }
                 )
 
             popular_hubs = list(
@@ -517,6 +695,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 exif_lon=processed.exif_lon,
                 width=processed.width,
                 height=processed.height,
+                thumbnail_data=processed.thumbnail_data or None,
             )
             db.add(up_row)
             db.flush()
@@ -571,10 +750,46 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 )
                 db.flush()
 
+            _record_search_event(
+                db,
+                user_id=user_id,
+                search_type="upload_photo",
+                query_text=scene_hint or rec_result.landmark_name or (best_dest.name if best_dest else "Photo analysis"),
+                region_filter=best_dest.region if best_dest else (rec_result.country or ""),
+                location_label=rec_result.landmark_name or (best_dest.name if best_dest else ""),
+                lat=processed.exif_lat or browser_lat or rec_result.latitude,
+                lon=processed.exif_lon or browser_lon or rec_result.longitude,
+            )
+
             analysis_id = analysis.id
 
         _save_analysis_metadata(upload_folder, analysis_id, rec_result, session_factory=app_session_factory)
         return redirect(url_for("recommendations", analysis_id=analysis_id))
+
+    @app.route("/uploads/<int:upload_id>/photo")
+    @login_required
+    def serve_upload_photo(upload_id: int):
+        """Serve database-backed compressed photo fallback for owner or active admin."""
+        user_id = session["user_id"]
+        with get_db_session(app_session_factory) as db:
+            up_row = db.get(UploadedImage, upload_id)
+            if not up_row:
+                abort(404)
+            is_owner = up_row.user_id == user_id
+            adm_user = None
+            if not is_owner and session.get("admin_user_id"):
+                adm_user, _ = admin_session_guard(db)
+            if not is_owner and not adm_user:
+                abort(403)
+            thumb = (up_row.thumbnail_data or "").strip()
+            file_path = (up_row.file_path or "").strip()
+
+        if thumb.startswith("data:image/jpeg;base64,"):
+            raw = base64.b64decode(thumb.split(",", 1)[1])
+            return Response(raw, mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+        if file_path.startswith(("http://", "https://")):
+            return redirect(file_path, code=302)
+        abort(404)
 
     @app.route("/recommendations/<int:analysis_id>")
     @login_required
@@ -597,6 +812,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             if resolved_url and resolved_url != upload_row.file_path:
                 upload_row.file_path = resolved_url
                 db.flush()
+            upload_display_url = upload_row.file_path
+            if not upload_available and upload_row.thumbnail_data:
+                upload_display_url = url_for("serve_upload_photo", upload_id=upload_row.id)
+                upload_available = True
             upload_photo_unavailable = not upload_available
 
             active_dest_id = analysis.confirmed_destination_id or analysis.predicted_destination_id
@@ -764,6 +983,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "recommendations.html",
             analysis=analysis,
             upload=upload_row,
+            upload_display_url=upload_display_url,
             upload_photo_unavailable=upload_photo_unavailable,
             active_dest=active_dest,
             recommendations=enriched_recs,
@@ -923,6 +1143,16 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
             reviews_summary = get_destination_reviews_summary(db, dest_id, user_id)
             dest = bundle["destination"]
+            _record_search_event(
+                db,
+                user_id=user_id,
+                search_type="destination_view",
+                query_text=dest.name,
+                region_filter=dest.region,
+                location_label=f"{dest.state}, {dest.country}",
+                lat=dest.latitude,
+                lon=dest.longitude,
+            )
             map_points = [
                 {
                     "id": dest.id,
@@ -1124,6 +1354,31 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             )
         return jsonify({"ok": True, "authenticated": True, "saved_ids": [str(r) for r in rows]})
 
+    @app.route("/api/activity/search", methods=["POST"])
+    def api_log_search_activity():
+        user_id = session.get("user_id")
+        if not user_id:
+            return jsonify({"ok": True, "logged": False})
+        payload = request.get_json(silent=True) or {}
+        query_text = str(payload.get("query_text") or "").strip()
+        region_filter = str(payload.get("region_filter") or "").strip()
+        search_type = str(payload.get("search_type") or "directory").strip()
+        if not query_text:
+            return jsonify({"ok": True, "logged": False})
+        geo = _extract_request_geo()
+        with get_db_session(app_session_factory) as db:
+            _record_search_event(
+                db,
+                user_id=user_id,
+                search_type=search_type,
+                query_text=query_text,
+                region_filter=region_filter,
+                location_label=", ".join(x for x in [geo["city"], geo["country"]] if x) or geo["location_source"],
+                lat=geo["latitude"],
+                lon=geo["longitude"],
+            )
+        return jsonify({"ok": True, "logged": True})
+
     @app.route("/admin/login", methods=["GET", "POST"])
     def admin_login():
         """Legacy admin-login route preserved as a clean redirect to the unified /login page."""
@@ -1150,23 +1405,200 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 "users": db.scalar(select(func.count(User.id))) or 0,
                 "uploads": db.scalar(select(func.count(UploadedImage.id))) or 0,
                 "analyses": db.scalar(select(func.count(ImageAnalysis.id))) or 0,
+                "login_logs": db.scalar(select(func.count(UserLoginLog.id))) or 0,
+                "search_logs": db.scalar(select(func.count(UserSearchLog.id))) or 0,
             }
-            recent_analyses = list(
-                db.scalars(select(ImageAnalysis).order_by(ImageAnalysis.id.desc()).limit(10)).all()
+
+            all_destinations_rows = list(
+                db.scalars(select(Destination).order_by(Destination.id.asc())).all()
             )
-            users_list = list(
-                db.scalars(select(User).order_by(User.id.asc()).limit(25)).all()
+            dest_name_map = {d.id: d.name for d in all_destinations_rows}
+            spot_counts = dict(
+                db.execute(
+                    select(NearbySpot.destination_id, func.count(NearbySpot.id)).group_by(
+                        NearbySpot.destination_id
+                    )
+                ).all()
             )
-            account_rows = [
+            amenity_counts = dict(
+                db.execute(
+                    select(LocalAmenity.destination_id, func.count(LocalAmenity.id)).group_by(
+                        LocalAmenity.destination_id
+                    )
+                ).all()
+            )
+            transit_counts = dict(
+                db.execute(
+                    select(TransitRoute.origin_destination_id, func.count(TransitRoute.id)).group_by(
+                        TransitRoute.origin_destination_id
+                    )
+                ).all()
+            )
+            destination_catalog = [
                 {
-                    "id": u.id,
-                    "username": u.username,
-                    "masked_email": mask_email(u.email),
-                    "role": u.role,
-                    "created_at": u.created_at.strftime("%Y-%m-%d") if u.created_at else "—",
+                    "id": d.id,
+                    "name": d.name,
+                    "state": d.state,
+                    "region": d.region,
+                    "category": d.category,
+                    "avg_rating": d.avg_rating,
+                    "latitude": d.latitude,
+                    "longitude": d.longitude,
+                    "best_season": d.best_season,
+                    "image_url": d.image_url,
+                    "spots": spot_counts.get(d.id, 0),
+                    "amenities": amenity_counts.get(d.id, 0),
+                    "transit": transit_counts.get(d.id, 0),
                 }
-                for u in users_list
+                for d in all_destinations_rows
             ]
+
+            users_list = list(
+                db.scalars(select(User).order_by(User.id.asc()).limit(100)).all()
+            )
+            user_map = {u.id: u for u in users_list}
+            profiles_map = {
+                p.user_id: p for p in db.scalars(select(UserProfile)).all()
+            }
+            saved_counts = dict(
+                db.execute(
+                    select(UserSavedDestination.user_id, func.count(UserSavedDestination.id)).group_by(
+                        UserSavedDestination.user_id
+                    )
+                ).all()
+            )
+
+            all_login_logs = list(
+                db.scalars(select(UserLoginLog).order_by(UserLoginLog.id.desc()).limit(120)).all()
+            )
+            all_search_logs = list(
+                db.scalars(select(UserSearchLog).order_by(UserSearchLog.id.desc()).limit(120)).all()
+            )
+            all_uploads = list(
+                db.scalars(select(UploadedImage).order_by(UploadedImage.id.desc()).limit(100)).all()
+            )
+            upload_map = {up.id: up for up in all_uploads}
+            all_analyses = list(
+                db.scalars(select(ImageAnalysis).order_by(ImageAnalysis.id.desc()).limit(60)).all()
+            )
+            meta_rows = list(
+                db.scalars(
+                    select(AnalysisMetadata).where(
+                        AnalysisMetadata.analysis_id.in_([a.id for a in all_analyses])
+                    )
+                ).all()
+            ) if all_analyses else []
+            meta_map: dict[int, dict[str, Any]] = {}
+            for m in meta_rows:
+                try:
+                    meta_map[m.analysis_id] = json.loads(m.payload_json or "{}")
+                except ValueError:
+                    meta_map[m.analysis_id] = {}
+
+            def _format_loc(city: str, region: str, country: str, lat: float | None, lon: float | None, source: str) -> str:
+                parts = [p for p in [city, region, country] if p]
+                base = ", ".join(parts) if parts else ("Localhost" if source == "local" else "Unknown")
+                if lat is not None and lon is not None:
+                    return f"{base} ({lat:.3f}, {lon:.3f})"
+                return base
+
+            recent_analyses = []
+            for row in all_analyses[:25]:
+                up = upload_map.get(row.uploaded_image_id)
+                owner = user_map.get(up.user_id) if up else None
+                meta = meta_map.get(row.id, {})
+                dest_id = row.confirmed_destination_id or row.predicted_destination_id
+                dest_label = dest_name_map.get(dest_id) if dest_id else (meta.get("landmark_name") or "Unidentified")
+                photo_src = ""
+                if up:
+                    if up.file_path and (up.file_path.startswith(("http://", "https://")) or (upload_folder / Path(up.file_path).name).is_file()):
+                        photo_src = up.file_path
+                    elif up.thumbnail_data:
+                        photo_src = url_for("serve_upload_photo", upload_id=up.id)
+                recent_analyses.append(
+                    {
+                        "id": row.id,
+                        "username": owner.username if owner else "—",
+                        "photo_src": photo_src,
+                        "place_name": dest_label,
+                        "visual_confidence": meta.get("visual_confidence"),
+                        "model_used": row.model_used,
+                        "predicted_destination_id": dest_id,
+                        "confidence_score": row.confidence_score,
+                        "needs_clarification": row.needs_clarification,
+                        "verification_status": meta.get("verification_status") or ("DB_MATCHED" if dest_id else "REVIEW"),
+                        "created_at": row.created_at,
+                    }
+                )
+
+            login_rows = [
+                {
+                    "id": lg.id,
+                    "username": user_map[lg.user_id].username if lg.user_id in user_map else lg.identifier,
+                    "identifier": lg.identifier,
+                    "status": lg.status,
+                    "location": _format_loc(lg.city, lg.region, lg.country, lg.latitude, lg.longitude, lg.location_source),
+                    "source": lg.location_source,
+                    "ip_address": lg.ip_address,
+                    "created_at": lg.created_at.strftime("%Y-%m-%d %H:%M") if lg.created_at else "—",
+                }
+                for lg in all_login_logs[:40]
+            ]
+
+            search_rows = [
+                {
+                    "id": sr.id,
+                    "username": user_map[sr.user_id].username if sr.user_id in user_map else "Guest",
+                    "search_type": sr.search_type,
+                    "query_text": sr.query_text,
+                    "region_filter": sr.region_filter or "—",
+                    "location_label": sr.location_label or "—",
+                    "created_at": sr.created_at.strftime("%Y-%m-%d %H:%M") if sr.created_at else "—",
+                }
+                for sr in all_search_logs[:40]
+            ]
+
+            account_rows = []
+            for u in users_list:
+                prof = profiles_map.get(u.id)
+                u_logins = [lg for lg in all_login_logs if lg.user_id == u.id]
+                latest_lg = u_logins[0] if u_logins else None
+                u_searches = [sr for sr in all_search_logs if sr.user_id == u.id]
+                u_uploads = [up for up in all_uploads if up.user_id == u.id]
+                u_analyses = [a for a in recent_analyses if a["username"] == u.username]
+                account_rows.append(
+                    {
+                        "id": u.id,
+                        "username": u.username,
+                        "full_name": (prof.full_name if prof and prof.full_name else "—"),
+                        "masked_email": mask_email(u.email),
+                        "role": u.role,
+                        "home_city": (prof.home_city if prof and prof.home_city else "—"),
+                        "interests": (prof.preferred_categories if prof and prof.preferred_categories else "—"),
+                        "privacy_level": (prof.privacy_level if prof else "friends"),
+                        "saved_count": saved_counts.get(u.id, 0),
+                        "last_location": (
+                            _format_loc(
+                                latest_lg.city,
+                                latest_lg.region,
+                                latest_lg.country,
+                                latest_lg.latitude,
+                                latest_lg.longitude,
+                                latest_lg.location_source,
+                            )
+                            if latest_lg
+                            else ((prof.home_city if prof and prof.home_city else "No logins logged yet"))
+                        ),
+                        "last_ip": latest_lg.ip_address if latest_lg else "—",
+                        "last_seen": latest_lg.created_at.strftime("%Y-%m-%d %H:%M") if (latest_lg and latest_lg.created_at) else "—",
+                        "search_count": len(u_searches),
+                        "recent_searches": [sr.query_text for sr in u_searches[:4]],
+                        "upload_count": len(u_uploads),
+                        "recent_photos": u_analyses[:3],
+                        "created_at": u.created_at.strftime("%Y-%m-%d") if u.created_at else "—",
+                    }
+                )
+
             db_dialect = db.bind.dialect.name.upper() if db.bind else "SQL"
             db.expunge_all()
 
@@ -1175,6 +1607,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "threshold": app.config.get("CONFIDENCE_THRESHOLD", Config.CONFIDENCE_THRESHOLD),
             "db_dialect": db_dialect,
             "gemini_configured": bool(app.config.get("GEMINI_API_KEY", Config.GEMINI_API_KEY)),
+            "blob_configured": is_blob_storage_configured(),
         }
         return render_template(
             "admin_dashboard.html",
@@ -1182,6 +1615,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             stats=stats,
             recent_analyses=recent_analyses,
             account_rows=account_rows,
+            login_rows=login_rows,
+            search_rows=search_rows,
+            destination_catalog=destination_catalog,
             sys_info=sys_info,
             csrf_token=get_admin_csrf_token(),
             session_minutes=max(5, int(app.config.get("ADMIN_SESSION_TIMEOUT_MINUTES", 30))),
@@ -1308,6 +1744,16 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 ),
                 result.http_status,
             )
+
+        if result.ok and is_authenticated and session.get("user_id"):
+            with get_db_session(app_session_factory) as db:
+                _record_search_event(
+                    db,
+                    user_id=session["user_id"],
+                    search_type="chatbot",
+                    query_text=str(payload.get("message") or "")[:300],
+                    location_label=str((payload.get("page_context") or {}).get("path") or "/"),
+                )
 
         return jsonify(
             {
