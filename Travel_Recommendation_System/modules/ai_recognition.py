@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from config import Config
 from database.models import Destination, NearbySpot
-from modules.geolocation import haversine_km
+from modules.geolocation import haversine_km, validate_coordinates
 from modules.place_enrichment import enrich_location_bundle
 
 logger = logging.getLogger("bharatlens.ai_recognition")
@@ -136,6 +136,8 @@ class RecognitionResult:
     description: str = ""
     official_url: str = ""
     place_image_url: str = ""
+    coordinate_precision: str = "none"
+    enrichment_status: dict[str, str] = field(default_factory=dict)
     plausible_destination_ids: list[int] = field(default_factory=list)
     dynamic_nearby_spots: list[dict[str, Any]] = field(default_factory=list)
     dynamic_hotels: list[dict[str, Any]] = field(default_factory=list)
@@ -296,6 +298,56 @@ def _geocode_nominatim(query: str, timeout_s: float = 3.5) -> dict[str, Any] | N
                     "country": addr.get("country"),
                     "osm_url": f"https://www.openstreetmap.org/{osm_type}/{osm_id}" if osm_id else "",
                 }
+                valid = validate_coordinates(out["lat"], out["lon"])
+                if not valid:
+                    out = None
+                else:
+                    out["lat"], out["lon"] = valid
+    except Exception:
+        out = None
+    _cache_set(cache_key, out)
+    return out
+
+
+def _geocode_photon(query: str, timeout_s: float = 3.5) -> dict[str, Any] | None:
+    """Forward geocode via Komoot Photon (OpenStreetMap) as a secondary geocoder."""
+    clean = re.sub(r"\s*\([^)]*\)", "", (query or "")).strip()
+    if not clean:
+        return None
+    cache_key = f"photon_fwd:{clean.lower()}"
+    hit, cached = _cache_get(cache_key)
+    if hit:
+        return cached
+    out: dict[str, Any] | None = None
+    try:
+        resp = requests.get(
+            "https://photon.komoot.io/api/",
+            params={"q": clean, "limit": 1},
+            headers=HTTP_HEADERS,
+            timeout=timeout_s,
+        )
+        if resp.status_code == 200:
+            feats = resp.json().get("features") or []
+            if feats:
+                feat = feats[0]
+                coords = (feat.get("geometry") or {}).get("coordinates") or []
+                props = feat.get("properties") or {}
+                if len(coords) >= 2:
+                    valid = validate_coordinates(coords[1], coords[0])
+                    if valid:
+                        osm_id = props.get("osm_id", "")
+                        osm_type_map = {"N": "node", "W": "way", "R": "relation"}
+                        osm_type = osm_type_map.get(str(props.get("osm_type") or "").upper(), "node")
+                        out = {
+                            "lat": valid[0],
+                            "lon": valid[1],
+                            "display_name": str(props.get("name") or ""),
+                            "city": props.get("city") or props.get("town") or props.get("village"),
+                            "district": props.get("district") or props.get("county"),
+                            "state": props.get("state"),
+                            "country": props.get("country"),
+                            "osm_url": f"https://www.openstreetmap.org/{osm_type}/{osm_id}" if osm_id else "",
+                        }
     except Exception:
         out = None
     _cache_set(cache_key, out)
@@ -332,15 +384,17 @@ def _reverse_geocode_nominatim(lat: float, lon: float, timeout_s: float = 3.5) -
     return out
 
 
-def _fetch_wikipedia_page_info(query: str, timeout_s: float = 3.5) -> tuple[str, str, str]:
+def _fetch_wikipedia_page_info(
+    query: str, timeout_s: float = 3.5
+) -> tuple[str, str, str, tuple[float, float] | None]:
     clean = re.sub(r"\s*\([^)]*\)", "", (query or "")).strip()
     if not clean:
-        return "", "", ""
-    cache_key = f"wiki_info:{clean.lower()}"
+        return "", "", "", None
+    cache_key = f"wiki_info_v2:{clean.lower()}"
     hit, cached = _cache_get(cache_key)
     if hit:
         return cached
-    res = ("", "", "")
+    res: tuple[str, str, str, tuple[float, float] | None] = ("", "", "", None)
     try:
         search_resp = requests.get(
             "https://en.wikipedia.org/w/api.php",
@@ -355,29 +409,51 @@ def _fetch_wikipedia_page_info(query: str, timeout_s: float = 3.5) -> tuple[str,
                 slug = requests.utils.quote(title.replace(" ", "_"))
                 article_url = f"https://en.wikipedia.org/wiki/{slug}"
                 extract = ""
+                coords: tuple[float, float] | None = None
                 summary_resp = requests.get(
                     f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
                     headers=HTTP_HEADERS,
                     timeout=timeout_s,
                 )
                 if summary_resp.status_code == 200:
-                    extract = str(summary_resp.json().get("extract") or "").strip()
-                res = (title, article_url, extract)
+                    sdata = summary_resp.json()
+                    extract = str(sdata.get("extract") or "").strip()
+                    sc = sdata.get("coordinates") or {}
+                    if isinstance(sc, dict):
+                        coords = validate_coordinates(sc.get("lat"), sc.get("lon"))
+                if coords is None:
+                    coord_resp = requests.get(
+                        "https://en.wikipedia.org/w/api.php",
+                        params={"action": "query", "titles": title, "prop": "coordinates", "format": "json"},
+                        headers=HTTP_HEADERS,
+                        timeout=timeout_s,
+                    )
+                    if coord_resp.status_code == 200:
+                        pages = (coord_resp.json().get("query") or {}).get("pages") or {}
+                        for p in pages.values():
+                            c_list = p.get("coordinates") or []
+                            if c_list and isinstance(c_list[0], dict):
+                                coords = validate_coordinates(c_list[0].get("lat"), c_list[0].get("lon"))
+                                if coords:
+                                    break
+                res = (title, article_url, extract, coords)
     except requests.RequestException:
-        res = ("", "", "")
+        res = ("", "", "", None)
     _cache_set(cache_key, res)
     return res
 
 
-def _fetch_wikidata_entity(query: str, timeout_s: float = 3.5) -> tuple[str, str, str]:
+def _fetch_wikidata_entity(
+    query: str, timeout_s: float = 3.5
+) -> tuple[str, str, str, tuple[float, float] | None]:
     clean = re.sub(r"\s*\([^)]*\)", "", (query or "")).strip()
     if not clean:
-        return "", "", ""
-    cache_key = f"wikidata:{clean.lower()}"
+        return "", "", "", None
+    cache_key = f"wikidata_v2:{clean.lower()}"
     hit, cached = _cache_get(cache_key)
     if hit:
         return cached
-    res = ("", "", "")
+    res: tuple[str, str, str, tuple[float, float] | None] = ("", "", "", None)
     try:
         resp = requests.get(
             "https://www.wikidata.org/w/api.php",
@@ -390,10 +466,26 @@ def _fetch_wikidata_entity(query: str, timeout_s: float = 3.5) -> tuple[str, str
             if items:
                 qid = str(items[0].get("id") or "")
                 desc = str(items[0].get("description") or "").strip()
+                coords: tuple[float, float] | None = None
                 if qid:
-                    res = (qid, f"https://www.wikidata.org/wiki/{qid}", desc)
+                    ent_resp = requests.get(
+                        "https://www.wikidata.org/w/api.php",
+                        params={"action": "wbgetentities", "ids": qid, "props": "claims", "format": "json"},
+                        headers=HTTP_HEADERS,
+                        timeout=timeout_s,
+                    )
+                    if ent_resp.status_code == 200:
+                        ent = (ent_resp.json().get("entities") or {}).get(qid) or {}
+                        p625 = (ent.get("claims") or {}).get("P625") or []
+                        for cl in p625:
+                            val = ((cl.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+                            if isinstance(val, dict):
+                                coords = validate_coordinates(val.get("latitude"), val.get("longitude"))
+                                if coords:
+                                    break
+                    res = (qid, f"https://www.wikidata.org/wiki/{qid}", desc, coords)
     except requests.RequestException:
-        res = ("", "", "")
+        res = ("", "", "", None)
     _cache_set(cache_key, res)
     return res
 
@@ -494,39 +586,143 @@ def _fetch_wikipedia_geosearch(lat: float, lon: float, timeout_s: float = 3.5) -
     return items
 
 
-def _verify_place_online(name: str, location_hint: str = "", timeout_s: float = 3.5) -> dict[str, Any]:
-    """Verify a recognized location via OpenStreetMap Nominatim, Wikipedia, Wikidata, and Wikivoyage."""
+def _verify_place_online(
+    name: str,
+    location_hint: str = "",
+    timeout_s: float = 3.5,
+    city: str | None = None,
+    district: str | None = None,
+    state: str | None = None,
+    country: str | None = None,
+    alt_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify a recognized location via Nominatim, Photon, Wikipedia coords, Wikidata P625, and Wikivoyage."""
     clean_name = re.sub(r"\s*\([^)]*\)", "", (name or "")).strip()
     if not clean_name:
-        return {"verified": False, "geo": None, "wiki_title": "", "wiki_url": "", "wiki_extract": "", "wikidata_url": "", "wikivoyage_url": "", "thumb": ""}
+        return {
+            "verified": False,
+            "verification_status": "UNVERIFIED",
+            "coordinate_precision": "none",
+            "geo": None,
+            "wiki_title": "",
+            "wiki_url": "",
+            "wiki_extract": "",
+            "wikidata_url": "",
+            "wikivoyage_url": "",
+            "thumb": "",
+        }
 
     query = f"{clean_name}, {location_hint}".strip(", ")
     with ThreadPoolExecutor(max_workers=5) as pool:
         geo_fut = pool.submit(_geocode_nominatim, query, timeout_s)
         wiki_fut = pool.submit(_fetch_wikipedia_page_info, query, timeout_s)
         wd_fut = pool.submit(_fetch_wikidata_entity, clean_name, timeout_s)
-        wv_fut = pool.submit(_fetch_wikivoyage_guide, location_hint.split(",")[0].strip() or clean_name, timeout_s)
+        wv_fut = pool.submit(_fetch_wikivoyage_guide, (city or location_hint.split(",")[0]).strip() or clean_name, timeout_s)
         thumb_fut = pool.submit(_fetch_wikimedia_thumbnail, clean_name, timeout_s)
 
         geo = geo_fut.result()
-        wiki_title, wiki_url, wiki_extract = wiki_fut.result()
-        _wd_id, wd_url, wd_desc = wd_fut.result()
+        wiki_title, wiki_url, wiki_extract, wiki_coords = wiki_fut.result()
+        _wd_id, wd_url, wd_desc, wd_coords = wd_fut.result()
         _wv_title, wv_url = wv_fut.result()
         thumb = thumb_fut.result()
 
-    if geo is None and location_hint:
-        geo = _geocode_nominatim(clean_name, timeout_s)
+    coord_precision = "exact" if geo else "none"
+
     if not wiki_title:
-        wiki_title, wiki_url, wiki_extract = _fetch_wikipedia_page_info(clean_name, timeout_s)
+        wiki_title, wiki_url, wiki_extract, wiki_coords = _fetch_wikipedia_page_info(clean_name, timeout_s)
 
     if wiki_title:
         cand_tokens = {t for t in re.findall(r"[a-z0-9]+", clean_name.lower()) if len(t) >= 3}
         wiki_tokens = set(re.findall(r"[a-z0-9]+", wiki_title.lower()))
         if cand_tokens and not (cand_tokens & wiki_tokens):
-            wiki_title, wiki_url, wiki_extract = "", "", ""
+            wiki_title, wiki_url, wiki_extract, wiki_coords = "", "", "", None
+
+    # Progressive exact-landmark geocoding fallbacks
+    if geo is None and wiki_coords:
+        rev = _reverse_geocode_nominatim(wiki_coords[0], wiki_coords[1], timeout_s) or {}
+        geo = {
+            "lat": wiki_coords[0],
+            "lon": wiki_coords[1],
+            "display_name": wiki_title or clean_name,
+            "city": rev.get("city") or city,
+            "district": rev.get("district") or district,
+            "state": rev.get("state") or state,
+            "country": rev.get("country") or country,
+            "osm_url": f"https://www.openstreetmap.org/?mlat={wiki_coords[0]}&mlon={wiki_coords[1]}#map=16/{wiki_coords[0]}/{wiki_coords[1]}",
+        }
+        coord_precision = "exact"
+
+    if geo is None and wd_coords:
+        rev = _reverse_geocode_nominatim(wd_coords[0], wd_coords[1], timeout_s) or {}
+        geo = {
+            "lat": wd_coords[0],
+            "lon": wd_coords[1],
+            "display_name": clean_name,
+            "city": rev.get("city") or city,
+            "district": rev.get("district") or district,
+            "state": rev.get("state") or state,
+            "country": rev.get("country") or country,
+            "osm_url": f"https://www.openstreetmap.org/?mlat={wd_coords[0]}&mlon={wd_coords[1]}#map=16/{wd_coords[0]}/{wd_coords[1]}",
+        }
+        coord_precision = "exact"
+
+    if geo is None:
+        exact_queries: list[str] = []
+        if district and country:
+            exact_queries.append(f"{clean_name}, {district}, {country}")
+        if location_hint:
+            exact_queries.append(clean_name)
+        for alt in (alt_names or [])[:2]:
+            clean_alt = re.sub(r"\s*\([^)]*\)", "", str(alt)).strip()
+            if clean_alt and clean_alt.lower() != clean_name.lower():
+                exact_queries.append(f"{clean_alt}, {location_hint}".strip(", "))
+        for eq in exact_queries:
+            geo = _geocode_nominatim(eq, timeout_s) or _geocode_photon(eq, timeout_s)
+            if geo:
+                coord_precision = "exact"
+                break
+
+    if geo is None:
+        geo = _geocode_photon(query, timeout_s)
+        if geo:
+            coord_precision = "exact"
+
+    # Administrative locality fallback (explicitly tagged as approximate locality coords)
+    if geo is None:
+        locality_queries = []
+        for parts in (
+            [city, district, state, country],
+            [city, state, country],
+            [district, state, country],
+        ):
+            q_loc = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
+            if q_loc and q_loc not in locality_queries:
+                locality_queries.append(q_loc)
+        for lq in locality_queries:
+            geo = _geocode_nominatim(lq, timeout_s) or _geocode_photon(lq, timeout_s)
+            if geo:
+                coord_precision = "locality"
+                break
+
+    valid_coords = validate_coordinates(geo.get("lat"), geo.get("lon")) if geo else None
+    if valid_coords is None:
+        geo = None
+        coord_precision = "none"
+
+    if valid_coords is not None:
+        verification_status = "VERIFIED" if coord_precision == "exact" else "LOCALITY_VERIFIED"
+        verified_bool = True
+    elif wiki_url or wd_url:
+        verification_status = "INFO_ONLY"
+        verified_bool = False
+    else:
+        verification_status = "UNVERIFIED"
+        verified_bool = False
 
     return {
-        "verified": bool(geo or wiki_url or wd_url),
+        "verified": verified_bool,
+        "verification_status": verification_status,
+        "coordinate_precision": coord_precision,
         "geo": geo,
         "wiki_title": wiki_title,
         "wiki_url": wiki_url,
@@ -1108,12 +1304,24 @@ def identify_destination(
             verification_status="CONTRADICTORY",
         )
 
-    # Online Verification (Nominatim + Wikipedia + Wikidata + Wikivoyage)
+    # Online Verification (Nominatim + Photon + Wikipedia + Wikidata + Wikivoyage)
     loc_hint = ", ".join(x for x in [pred_city, pred_state, pred_country] if x)
-    verified_online = _verify_place_online(landmark_name, loc_hint, timeout_s=3.5)
+    alt_names_list = [str(x).strip() for x in (parsed.get("alternative_names") or []) if x]
+    verified_online = _verify_place_online(
+        landmark_name,
+        loc_hint,
+        timeout_s=3.5,
+        city=pred_city,
+        district=pred_district,
+        state=pred_state,
+        country=pred_country,
+        alt_names=alt_names_list,
+    )
     geo = verified_online.get("geo")
-    v_lat = float(geo["lat"]) if (geo and geo.get("lat") is not None) else None
-    v_lon = float(geo["lon"]) if (geo and geo.get("lon") is not None) else None
+    valid_geo = validate_coordinates(geo.get("lat"), geo.get("lon")) if geo else None
+    v_lat = valid_geo[0] if valid_geo else None
+    v_lon = valid_geo[1] if valid_geo else None
+    coord_precision = verified_online.get("coordinate_precision") or ("exact" if valid_geo else "none")
     v_city = (geo.get("city") if geo else None) or pred_city
     v_district = (geo.get("district") if geo else None) or pred_district
     v_state = (geo.get("state") if geo else None) or pred_state
@@ -1159,10 +1367,10 @@ def identify_destination(
             for cat in (t_bundle.get("categories") or [])
             for item in (cat.get("items") or [])
         ][:10]
-        ver_status = "VERIFIED" if verified_online.get("verified") else "UNVERIFIED"
+        ver_status = verified_online.get("verification_status") or ("VERIFIED" if valid_geo else "UNVERIFIED")
         info_src = ", ".join(
             src for src, flag in [
-                ("OpenStreetMap Nominatim", bool(geo)),
+                ("OpenStreetMap / Geocoding", bool(geo)),
                 ("Wikipedia / Wikimedia", bool(verified_online.get("wiki_url") or enriched_bundle["attractions"])),
                 ("OpenStreetMap & Wikidata", bool(enriched_bundle["hotels"] or flat_transit)),
             ] if flag
@@ -1189,6 +1397,8 @@ def identify_destination(
             visual_confidence=raw_conf,
             db_match_confidence=None,
             verification_status=ver_status,
+            coordinate_precision=coord_precision,
+            enrichment_status=dict(enriched_bundle.get("status") or {}),
             info_source=info_src,
             description=wiki_extract or str(parsed.get("visual_evidence") or ""),
             official_url=verified_online.get("wiki_url") or (geo.get("osm_url") if geo else "") or "",
@@ -1244,6 +1454,8 @@ def identify_destination(
             visual_confidence=raw_conf,
             db_match_confidence=best.combined_confidence,
             verification_status="VERIFIED",
+            coordinate_precision="exact",
+            enrichment_status={"attractions": "ok", "hotels": "ok", "transport": "ok"},
             info_source="Local India DB + Gemini Vision",
             description=best.destination.description,
             official_url=verified_online.get("wiki_url") or "",
@@ -1273,12 +1485,12 @@ def identify_destination(
         hubs_with_dist.sort(key=lambda x: x[0])
         nearby_db_hub_ids = [did for dist, did in hubs_with_dist[:5] if dist <= 150.0]
 
-    ver_status = "VERIFIED" if verified_online.get("verified") else "UNVERIFIED"
+    ver_status = verified_online.get("verification_status") or ("VERIFIED" if valid_geo else "UNVERIFIED")
     info_src = ", ".join(
         src for src, flag in [
-            ("OpenStreetMap Nominatim", bool(geo)),
+            ("OpenStreetMap / Geocoding", bool(geo)),
             ("Wikipedia / Wikimedia", bool(verified_online.get("wiki_url") or enriched_bundle["attractions"])),
-            ("OSM Photon", bool(enriched_bundle["hotels"] or flat_transit)),
+            ("OSM & Wikidata", bool(enriched_bundle["hotels"] or flat_transit)),
         ] if flag
     ) or "Gemini Visual Recognition"
     full_label = _format_place_label(landmark_name, v_city, v_state, v_country or "India")
@@ -1291,7 +1503,11 @@ def identify_destination(
         needs_clarification=True,
         notes=(
             f"Identified: {full_label} (visual confidence {round(raw_conf * 100)}%). "
-            "Not in the 50-destination India catalog — displaying verified dynamic location details."
+            + (
+                "Not in the 50-destination India catalog — displaying verified dynamic location details."
+                if valid_geo
+                else "Not in the 50-destination India catalog — coordinates could not be confirmed yet."
+            )
         ),
         recognition_status="RECOGNIZED_OUTSIDE_DB",
         landmark_name=landmark_name,
@@ -1304,6 +1520,8 @@ def identify_destination(
         visual_confidence=raw_conf,
         db_match_confidence=None,
         verification_status=ver_status,
+        coordinate_precision=coord_precision,
+        enrichment_status=dict(enriched_bundle.get("status") or {}),
         info_source=info_src,
         description=wiki_extract or str(parsed.get("visual_evidence") or ""),
         official_url=verified_online.get("wiki_url") or (geo.get("osm_url") if geo else "") or "",
