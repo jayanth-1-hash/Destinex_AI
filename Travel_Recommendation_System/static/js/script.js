@@ -11,6 +11,7 @@ document.addEventListener("DOMContentLoaded", () => {
     helpBtn.onclick = () => guideDlg.showModal();
   }
   initFeatureSlider();
+  initHeroSlideshow();
   initDropzone();
   initLocationToggle();
   initDirectoryControls();
@@ -383,9 +384,9 @@ function initDirectoryControls() {
     expanded = false;
   const highlights = ["taj_mahal", "alleppey", "hawa_mahal", "kedarnath"];
   const rank = (card) => {
-    const index = highlights.indexOf(
-      card.querySelector("img").src.split("/").pop().split(".")[0],
-    );
+    const imgSrc = card.querySelector("img")?.getAttribute("src") || "";
+    const slug = imgSrc.split("/").pop().split(".")[0];
+    const index = highlights.indexOf(slug);
     return index < 0 ? highlights.length : index;
   };
   cards.sort((a, b) => rank(a) - rank(b));
@@ -523,14 +524,39 @@ function initDirectoryControls() {
         }
       }),
   );
+  let searchLogTimer = null;
+  function logExploreSearch(queryText, regionFilter) {
+    if (!isAuthenticatedAccount) return;
+    const cleanQ = (queryText || "").trim();
+    if (!cleanQ && (!regionFilter || regionFilter === "All")) return;
+    fetch("/api/activity/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      keepalive: true,
+      body: JSON.stringify({
+        search_type: "directory",
+        query_text: cleanQ || `Region: ${regionFilter}`,
+        region_filter: regionFilter || "All",
+      }),
+    }).catch(() => {});
+  }
+
   pills.forEach(
     (pill) =>
       (pill.onclick = () => {
         region = pill.dataset.regionFilter;
         render();
+        logExploreSearch(search.value, region);
       }),
   );
-  search.oninput = render;
+  search.oninput = () => {
+    render();
+    if (searchLogTimer) clearTimeout(searchLogTimer);
+    const val = search.value.trim();
+    if (val.length >= 2) {
+      searchLogTimer = setTimeout(() => logExploreSearch(val, region), 750);
+    }
+  };
   toggle.onclick = () => {
     expanded = !expanded;
     render();
@@ -556,27 +582,58 @@ function initDirectoryControls() {
   };
   navigate();
   syncSavedFromServer();
+}
 
-  const scenes = [...document.querySelectorAll(".scene")];
-  const dots = [...document.querySelectorAll(".dots button")];
-  if (scenes.length && dots.length) {
-    let current = 0;
-    function slide(index) {
-      current = (index + scenes.length) % scenes.length;
-      scenes.forEach((scene, i) =>
-        scene.classList.toggle("current", i === current),
-      );
-      dots.forEach((dot, i) => dot.setAttribute("aria-pressed", i === current));
-      const placeEl = get("place");
-      if (placeEl) placeEl.textContent = scenes[current].dataset.title;
+function initHeroSlideshow() {
+  const hero = document.querySelector(".travel-hero");
+  const scenes = [...document.querySelectorAll(".travel-hero .scene")];
+  const dots = [...document.querySelectorAll(".scene-nav .dots button")];
+  if (!scenes.length) return;
+
+  let current = 0;
+  let paused = false;
+  let timer = null;
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const placeEl = document.getElementById("place");
+
+  function slide(index) {
+    current = (index + scenes.length) % scenes.length;
+    scenes.forEach((scene, i) => scene.classList.toggle("current", i === current));
+    dots.forEach((dot, i) => dot.setAttribute("aria-pressed", String(i === current)));
+    if (placeEl && scenes[current]?.dataset?.title) {
+      placeEl.textContent = scenes[current].dataset.title;
     }
-    dots.forEach((dot, i) => (dot.onclick = () => slide(i)));
-    document
-      .querySelectorAll("[data-step]")
-      .forEach(
-        (btn) => (btn.onclick = () => slide(current + Number(btn.dataset.step))),
-      );
   }
+
+  function resetAutoTimer() {
+    if (timer) clearInterval(timer);
+    if (!reduced && scenes.length > 1) {
+      timer = setInterval(() => {
+        if (!paused && document.visibilityState === "visible") {
+          slide(current + 1);
+        }
+      }, 5000);
+    }
+  }
+
+  dots.forEach((dot, i) =>
+    dot.addEventListener("click", () => {
+      slide(i);
+      resetAutoTimer();
+    }),
+  );
+  document.querySelectorAll("[data-step]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      slide(current + Number(btn.dataset.step));
+      resetAutoTimer();
+    }),
+  );
+
+  if (hero) {
+    hero.addEventListener("mouseenter", () => { paused = true; }, { passive: true });
+    hero.addEventListener("mouseleave", () => { paused = false; }, { passive: true });
+  }
+  resetAutoTimer();
 }
 
 function initDietFilters() {
@@ -605,6 +662,157 @@ function initDietFilters() {
         }
       });
     });
+  });
+}
+
+function initDropzone() {
+  const dropzone = document.getElementById("photoDropzone");
+  const fileInput = document.getElementById("photoInput");
+  const preview = document.getElementById("photoPreview");
+  const label = document.getElementById("dropzoneLabel");
+  if (!dropzone || !fileInput) return;
+
+  const clear = document.getElementById("clearPhoto");
+  const url = document.getElementById("image_url");
+  const form = fileInput.form;
+  const submit = form.querySelector('[type="submit"]');
+  const scanOverlay = document.getElementById("aiScanOverlay");
+  const scanPreviewImg = document.getElementById("scanPreviewImg");
+  const initialLabel = label.textContent;
+
+  dropzone.onclick = (event) => {
+    if (event.target !== fileInput) fileInput.click();
+  };
+  dropzone.onkeydown = (event) => {
+    if (["Enter", " "].includes(event.key)) {
+      event.preventDefault();
+      fileInput.click();
+    }
+  };
+  clear.onclick = () => {
+    fileInput.value = "";
+    preview.hidden = clear.hidden = true;
+    preview.removeAttribute("src");
+    label.textContent = initialLabel;
+    url.disabled = false;
+    dropzone.focus();
+  };
+  function selectPhoto() {
+    const file = fileInput.files[0];
+    if (!file) return clear.click();
+    if (
+      !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+      file.size > 10485760
+    ) {
+      clear.click();
+      label.textContent = "Choose a JPG, PNG or WebP under 10 MB.";
+      return;
+    }
+    clear.hidden = false;
+    url.disabled = true;
+    url.setCustomValidity("");
+    showPreview(file, preview, label);
+  }
+  url.oninput = () => url.setCustomValidity("");
+  form.onsubmit = (event) => {
+    if (!fileInput.files.length && !url.value.trim()) {
+      event.preventDefault();
+      url.setCustomValidity("Choose a photo or enter an image link.");
+      url.reportValidity();
+      return;
+    }
+    submit.textContent = "Analyzing photo…";
+    submit.disabled = true;
+    if (scanOverlay) {
+      if (scanPreviewImg) {
+        if (preview && !preview.hidden && preview.src) {
+          scanPreviewImg.src = preview.src;
+          scanPreviewImg.hidden = false;
+        } else if (url.value.trim()) {
+          scanPreviewImg.src = url.value.trim();
+          scanPreviewImg.hidden = false;
+        } else {
+          scanPreviewImg.hidden = true;
+        }
+      }
+      scanOverlay.hidden = false;
+    }
+  };
+  window.addEventListener("pageshow", () => {
+    submit.disabled = false;
+    submit.textContent = "Identify location";
+    if (scanOverlay) scanOverlay.hidden = true;
+  });
+
+  fileInput.onchange = selectPhoto;
+
+  ["dragenter", "dragover"].forEach((evt) => {
+    dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropzone.classList.add("drag-over");
+    });
+  });
+
+  ["dragleave", "drop"].forEach((evt) => {
+    dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("drag-over");
+    });
+  });
+
+  dropzone.addEventListener("drop", (e) => {
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      fileInput.files = files;
+      selectPhoto();
+    }
+  });
+}
+
+function showPreview(file, previewEl, labelEl) {
+  if (labelEl) labelEl.textContent = `Selected: ${file.name}`;
+  if (!previewEl) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    previewEl.src = ev.target.result;
+    previewEl.hidden = false;
+  };
+  reader.readAsDataURL(file);
+}
+
+function initLocationToggle() {
+  const btn = document.getElementById("useGpsBtn");
+  const latField = document.getElementById("browserLat");
+  const lonField = document.getElementById("browserLon");
+  const statusEl = document.getElementById("gpsStatus");
+  if (!btn || !latField || !lonField) return;
+
+  btn.addEventListener("click", () => {
+    if (latField.value) {
+      latField.value = lonField.value = "";
+      statusEl.textContent = "Location removed.";
+      btn.textContent = "Attach my location";
+      return;
+    }
+    if (!navigator.geolocation) {
+      if (statusEl) statusEl.textContent = "Browser GPS is unavailable.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Detecting location…";
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        btn.textContent = "Remove location";
+        latField.value = pos.coords.latitude.toFixed(6);
+        lonField.value = pos.coords.longitude.toFixed(6);
+        if (statusEl)
+          statusEl.textContent = `GPS attached (${latField.value}, ${lonField.value})`;
+      },
+      () => {
+        if (statusEl)
+          statusEl.textContent = "Location declined — visual AI still works.";
+      },
+      { timeout: 6000 },
+    );
   });
 }
 

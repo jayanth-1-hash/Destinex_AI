@@ -37,8 +37,8 @@
   inset: 0;
   z-index: -2;
   background:
-    radial-gradient(circle at 50% 35%, rgba(15, 118, 110, 0.52) 0%, rgba(16, 42, 67, 0.88) 100%),
-    linear-gradient(180deg, rgba(16, 42, 67, 0.45) 0%, rgba(16, 42, 67, 0.88) 100%);
+    radial-gradient(circle at 50% 35%, rgba(15, 118, 110, 0.16) 0%, rgba(16, 42, 67, 0.48) 100%),
+    linear-gradient(180deg, rgba(16, 42, 67, 0.22) 0%, rgba(16, 42, 67, 0.54) 100%);
 }
 
 .topo-bg-svg {
@@ -290,7 +290,7 @@
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: linear-gradient(180deg, rgba(16, 42, 67, 0.08) 25%, rgba(16, 42, 67, 0.88) 100%);
+  background: linear-gradient(180deg, rgba(16, 42, 67, 0) 42%, rgba(16, 42, 67, 0.72) 100%);
 }
 
 .bento-card:hover {
@@ -1211,10 +1211,10 @@
   100% { background-position: -200% 0; }
 }
 
-/* Scroll Reveal (never trap headings at opacity: 0) */
+/* Scroll Reveal (always crisp and visible; never trap cards or photos at opacity: 0) */
 .reveal-on-scroll {
-  opacity: 0;
-  transform: translateY(10px);
+  opacity: 1;
+  transform: translateY(0);
   transition: opacity 0.35s var(--ease-out), transform 0.35s var(--ease-out);
   transition-delay: 0ms;
 }
@@ -1432,16 +1432,16 @@ body.index .travel-hero {
 
 body.index .travel-hero::after {
   background:
-    radial-gradient(circle at 50% 35%, rgba(15, 118, 110, 0.28) 0%, rgba(16, 42, 67, 0.56) 100%),
-    linear-gradient(180deg, rgba(16, 42, 67, 0.24) 0%, rgba(16, 42, 67, 0.58) 100%);
+    radial-gradient(circle at 50% 35%, rgba(15, 118, 110, 0.14) 0%, rgba(16, 42, 67, 0.44) 100%),
+    linear-gradient(180deg, rgba(16, 42, 67, 0.18) 0%, rgba(16, 42, 67, 0.52) 100%);
 }
 
 body.index .scene-nav {
-  background: rgba(16, 42, 67, 0.48);
+  background: rgba(16, 42, 67, 0.44);
 }
 
 body.index .bento-card::after {
-  background: linear-gradient(180deg, rgba(16, 42, 67, 0.04) 30%, rgba(16, 42, 67, 0.68) 100%);
+  background: linear-gradient(180deg, rgba(16, 42, 67, 0) 45%, rgba(16, 42, 67, 0.68) 100%);
 }
 
 body.index .emerald-band {
