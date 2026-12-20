@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import socket
 import tempfile
@@ -39,6 +40,7 @@ class ProcessedImageResult:
     exif_lon: float | None
     quality_note: str
     is_ephemeral_scratch: bool = False
+    thumbnail_data: str = ""
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -131,6 +133,17 @@ def _finalize_image_bytes(
         return None, "Failed to encode processed image."
     encoded_bytes = buf.getvalue()
 
+    thumb_img = normalized.copy()
+    thumb_img.thumbnail((560, 560), Image.Resampling.LANCZOS)
+    thumb_buf = BytesIO()
+    thumbnail_data = ""
+    try:
+        thumb_img.save(thumb_buf, format="JPEG", quality=74, optimize=True)
+        b64_str = base64.b64encode(thumb_buf.getvalue()).decode("ascii")
+        thumbnail_data = f"data:image/jpeg;base64,{b64_str}"
+    except OSError:
+        thumbnail_data = ""
+
     if is_blob_storage_configured():
         blob_url, blob_err = upload_image_bytes(filename, encoded_bytes, content_type=mime_type)
         if not blob_url:
@@ -171,6 +184,7 @@ def _finalize_image_bytes(
             exif_lon=exif_lon,
             quality_note=quality_note,
             is_ephemeral_scratch=is_ephemeral,
+            thumbnail_data=thumbnail_data,
         ),
         None,
     )

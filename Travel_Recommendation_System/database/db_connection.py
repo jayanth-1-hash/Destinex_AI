@@ -8,8 +8,9 @@ from typing import Iterator
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
+from sqlalchemy.pool import NullPool
 
-from config import Config
+from config import Config, IS_VERCEL
 from database.models import Base
 
 
@@ -50,7 +51,14 @@ def build_engine(database_url: str | None = None) -> Engine:
     """Create a SQLAlchemy engine configured for SQLite, Postgres/Supabase, or MySQL."""
     raw_url = database_url or Config.DATABASE_URL
     url, connect_args = _normalize_database_url(raw_url)
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True, future=True)
+    engine_kwargs: dict = {
+        "connect_args": connect_args,
+        "pool_pre_ping": True,
+        "future": True,
+    }
+    if url.startswith("postgresql+pg8000://") and (IS_VERCEL or ":6543/" in url):
+        engine_kwargs["poolclass"] = NullPool
+    engine = create_engine(url, **engine_kwargs)
 
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
@@ -66,29 +74,37 @@ engine = build_engine()
 SessionFactory = scoped_session(sessionmaker(bind=engine, autoflush=False, expire_on_commit=False))
 
 
-def _apply_sqlite_migrations(eng: Engine) -> None:
-    """Idempotently add newly introduced columns when upgrading an existing SQLite DB."""
-    if eng.dialect.name != "sqlite":
+def _apply_schema_migrations(eng: Engine) -> None:
+    """Idempotently add newly introduced columns when upgrading an existing SQLite or Postgres DB."""
+    if eng.dialect.name == "sqlite":
+        with eng.begin() as conn:
+            dest_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(destinations)"))}
+            if dest_cols and "region" not in dest_cols:
+                conn.execute(text("ALTER TABLE destinations ADD COLUMN region VARCHAR(40) NOT NULL DEFAULT 'South'"))
+
+            amenity_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(local_amenities)"))}
+            if amenity_cols and "diet_type" not in amenity_cols:
+                conn.execute(text("ALTER TABLE local_amenities ADD COLUMN diet_type VARCHAR(32) NOT NULL DEFAULT 'Stay'"))
+
+            spot_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(nearby_spots)"))}
+            if spot_cols and "image_url" not in spot_cols:
+                conn.execute(text("ALTER TABLE nearby_spots ADD COLUMN image_url VARCHAR(500) NOT NULL DEFAULT ''"))
+
+            upload_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(uploaded_images)"))}
+            if upload_cols and "thumbnail_data" not in upload_cols:
+                conn.execute(text("ALTER TABLE uploaded_images ADD COLUMN thumbnail_data TEXT"))
         return
-    with eng.begin() as conn:
-        dest_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(destinations)"))}
-        if dest_cols and "region" not in dest_cols:
-            conn.execute(text("ALTER TABLE destinations ADD COLUMN region VARCHAR(40) NOT NULL DEFAULT 'South'"))
 
-        amenity_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(local_amenities)"))}
-        if amenity_cols and "diet_type" not in amenity_cols:
-            conn.execute(text("ALTER TABLE local_amenities ADD COLUMN diet_type VARCHAR(32) NOT NULL DEFAULT 'Stay'"))
-
-        spot_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(nearby_spots)"))}
-        if spot_cols and "image_url" not in spot_cols:
-            conn.execute(text("ALTER TABLE nearby_spots ADD COLUMN image_url VARCHAR(500) NOT NULL DEFAULT ''"))
+    if eng.dialect.name == "postgresql":
+        with eng.begin() as conn:
+            conn.execute(text("ALTER TABLE uploaded_images ADD COLUMN IF NOT EXISTS thumbnail_data TEXT"))
 
 
 def init_db(target_engine: Engine | None = None) -> None:
     """Create all tables defined in ORM metadata and apply lightweight column migrations."""
     eng = target_engine or engine
     Base.metadata.create_all(bind=eng)
-    _apply_sqlite_migrations(eng)
+    _apply_schema_migrations(eng)
 
 
 @contextmanager

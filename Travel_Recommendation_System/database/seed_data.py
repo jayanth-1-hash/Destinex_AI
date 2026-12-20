@@ -13,6 +13,7 @@ from database.models import (
     Destination,
     DestinationImage,
     LocalAmenity,
+    NearbySpot,
     Rating,
     Review,
     TransitRoute,
@@ -83,6 +84,21 @@ def seed_database(db: Session) -> None:
     """Seed 50 curated Indian destinations, local amenities, bus routes, and train CLIP index."""
     existing_count = db.scalar(select(func.count(Destination.id))) or 0
     if existing_count >= 50:
+        spot_count = db.scalar(select(func.count(NearbySpot.id))) or 0
+        amenity_count = db.scalar(select(func.count(LocalAmenity.id))) or 0
+        transit_count = db.scalar(select(func.count(TransitRoute.id))) or 0
+        review_count = db.scalar(select(func.count(Review.id))) or 0
+        missing_spot_imgs = (
+            db.scalar(select(func.count(NearbySpot.id)).where(NearbySpot.image_url == "")) or 0
+        )
+        if (
+            spot_count >= 140
+            and amenity_count >= 100
+            and transit_count >= 100
+            and review_count >= 90
+            and missing_spot_imgs == 0
+        ):
+            return
         enrich_all_50_destinations(db)
         return
 

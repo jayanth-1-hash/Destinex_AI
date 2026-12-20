@@ -103,7 +103,6 @@ def ensure_env_admin(
     if not password and not password_hash:
         return None
 
-    final_hash = password_hash.strip() if password_hash else generate_password_hash(password)
     final_user = clean_user or clean_email.split("@")[0]
     final_email = clean_email or f"{final_user}@admin.local"
 
@@ -111,10 +110,23 @@ def ensure_env_admin(
         select(User).where(or_(User.email == final_email, User.username == final_user))
     )
     if existing:
+        if password_hash and existing.password_hash == password_hash.strip():
+            if existing.role != "admin":
+                existing.role = "admin"
+                db.flush()
+            return existing
+        if not password_hash and password and check_password_hash(existing.password_hash, password):
+            if existing.role != "admin":
+                existing.role = "admin"
+                db.flush()
+            return existing
+        final_hash = password_hash.strip() if password_hash else generate_password_hash(password)
         existing.role = "admin"
         existing.password_hash = final_hash
         db.flush()
         return existing
+
+    final_hash = password_hash.strip() if password_hash else generate_password_hash(password)
 
     admin = User(
         username=final_user,
