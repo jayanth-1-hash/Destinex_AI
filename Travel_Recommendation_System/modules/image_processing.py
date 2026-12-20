@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import tempfile
 import uuid
 from dataclasses import dataclass
 from io import BytesIO
@@ -15,7 +16,15 @@ from PIL import Image, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 from werkzeug.datastructures import FileStorage
 
 from config import Config
+from modules.cloud_storage import is_blob_storage_configured, upload_image_bytes
 from modules.geolocation import extract_exif_gps_from_image
+
+_FORMAT_META = {
+    ".jpg": ("JPEG", "image/jpeg"),
+    ".jpeg": ("JPEG", "image/jpeg"),
+    ".png": ("PNG", "image/png"),
+    ".webp": ("WEBP", "image/webp"),
+}
 
 
 @dataclass
@@ -29,6 +38,7 @@ class ProcessedImageResult:
     exif_lat: float | None
     exif_lon: float | None
     quality_note: str
+    is_ephemeral_scratch: bool = False
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -110,15 +120,39 @@ def _finalize_image_bytes(
         normalized = normalized.resize((new_w, new_h), Image.Resampling.LANCZOS)
         width, height = new_w, new_h
 
-    upload_folder.mkdir(parents=True, exist_ok=True)
-    safe_ext = extension_hint.lower() if extension_hint.lower() in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+    safe_ext = extension_hint.lower() if extension_hint.lower() in _FORMAT_META else ".jpg"
+    pil_fmt, mime_type = _FORMAT_META[safe_ext]
     filename = f"{uuid.uuid4().hex}{safe_ext}"
-    dest_path = upload_folder / filename
 
+    buf = BytesIO()
     try:
-        normalized.save(dest_path, quality=90)
+        normalized.save(buf, format=pil_fmt, quality=90)
     except OSError:
-        return None, "Failed to write processed image to disk."
+        return None, "Failed to encode processed image."
+    encoded_bytes = buf.getvalue()
+
+    if is_blob_storage_configured():
+        blob_url, blob_err = upload_image_bytes(filename, encoded_bytes, content_type=mime_type)
+        if not blob_url:
+            return None, blob_err or "Cloud image upload failed. Please try again."
+        scratch_dir = Path(tempfile.gettempdir()) / "destinex_scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = scratch_dir / filename
+        try:
+            dest_path.write_bytes(encoded_bytes)
+        except OSError:
+            return None, "Failed to stage temporary image for AI analysis."
+        relative_url = blob_url
+        is_ephemeral = True
+    else:
+        upload_folder.mkdir(parents=True, exist_ok=True)
+        dest_path = upload_folder / filename
+        try:
+            dest_path.write_bytes(encoded_bytes)
+        except OSError:
+            return None, "Failed to write processed image to disk."
+        relative_url = f"/static/uploads/{filename}"
+        is_ephemeral = False
 
     notes = []
     if blur_score < 25.0:
@@ -130,12 +164,13 @@ def _finalize_image_bytes(
     return (
         ProcessedImageResult(
             saved_path=dest_path,
-            relative_url=f"/static/uploads/{filename}",
+            relative_url=relative_url,
             width=width,
             height=height,
             exif_lat=exif_lat,
             exif_lon=exif_lon,
             quality_note=quality_note,
+            is_ephemeral_scratch=is_ephemeral,
         ),
         None,
     )

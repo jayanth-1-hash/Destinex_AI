@@ -2,7 +2,7 @@
 {% block title %}Travel Circle — Destinex AI{% endblock %}
 
 {% block content %}
-<div class="saas-head reveal-on-scroll">
+<div class="saas-head">
   <div>
     <span class="eyebrow">{{icon('users',13)}} Community Circle</span>
     <h1>Your travel circle</h1>
@@ -15,7 +15,7 @@
 </div>
 
 <div class="split-layout" style="margin-bottom: 28px;">
-  <div class="card reveal-on-scroll" data-spotlight>
+  <div class="card" data-spotlight>
     <div class="card-body">
       <span class="eyebrow">{{icon('user',13)}} Invite</span>
       <h3>Add a Friend</h3>
@@ -33,11 +33,14 @@
           <p class="muted" style="margin-bottom: 8px;">Suggested Explorers</p>
           <div class="chip-group">
             {% for sug in overview.suggestions %}
-              <form method="post" action="{{ url_for('friends') }}">
-                <input type="hidden" name="action" value="send">
-                <input type="hidden" name="identifier" value="{{ sug.username }}">
-                <button class="chip-option" type="submit">+ {{ sug.username }}</button>
-              </form>
+              <div class="btn-row" style="gap: 6px;">
+                <a class="chip-option" href="{{ url_for('friend_profile', username=sug.username) }}">@{{ sug.username }}</a>
+                <form method="post" action="{{ url_for('friends') }}">
+                  <input type="hidden" name="action" value="send">
+                  <input type="hidden" name="identifier" value="{{ sug.username }}">
+                  <button class="chip-option" type="submit" aria-label="Send friend request to {{ sug.username }}">+ Add</button>
+                </form>
+              </div>
             {% endfor %}
           </div>
         </div>
@@ -45,7 +48,7 @@
     </div>
   </div>
 
-  <div class="card reveal-on-scroll" data-spotlight>
+  <div class="card" data-spotlight>
     <div class="card-body">
       <span class="eyebrow">{{icon('clock',13)}} Requests</span>
       <h3>Pending Requests (<span class="num">{{ overview.incoming_requests|length }}</span>)</h3>
@@ -53,36 +56,60 @@
         <div class="pastel-rows" style="margin-top: 12px;">
           {% for req in overview.incoming_requests %}
             <div class="pastel-row">
-              <div class="person">
+              <a class="person" href="{{ url_for('friend_profile', username=req.user.username) }}">
                 <span class="p-avatar">{{ req.user.username[0]|upper }}</span>
                 <div>
                   <b>{{ req.user.username }}</b>
-                  <small>Friend request</small>
+                  <small>Incoming request</small>
                 </div>
-              </div>
+              </a>
               <div class="btn-row">
                 <form method="post" action="{{ url_for('friends') }}">
                   <input type="hidden" name="connection_id" value="{{ req.connection.id }}">
                   <input type="hidden" name="action" value="accept">
-                  <button class="btn btn-primary" style="min-height: 36px; padding: 6px 14px;" type="submit">Accept</button>
+                  <button class="btn btn-primary" style="min-height: 44px; padding: 8px 16px;" type="submit">Accept</button>
                 </form>
                 <form method="post" action="{{ url_for('friends') }}">
                   <input type="hidden" name="connection_id" value="{{ req.connection.id }}">
                   <input type="hidden" name="action" value="decline">
-                  <button class="btn btn-secondary" style="min-height: 36px; padding: 6px 14px;" type="submit">Decline</button>
+                  <button class="btn btn-secondary" style="min-height: 44px; padding: 8px 16px;" type="submit">Decline</button>
                 </form>
               </div>
             </div>
           {% endfor %}
         </div>
       {% else %}
-        <p class="muted" style="margin-top: 12px;">No pending friend requests right now.</p>
+        <p class="muted" style="margin-top: 12px;">No incoming friend requests right now.</p>
+      {% endif %}
+
+      {% if overview.outgoing_requests %}
+        <div style="margin-top: 20px;">
+          <p class="muted" style="margin-bottom: 8px;">Sent Requests (<span class="num">{{ overview.outgoing_requests|length }}</span>)</p>
+          <div class="pastel-rows">
+            {% for req in overview.outgoing_requests %}
+              <div class="pastel-row">
+                <a class="person" href="{{ url_for('friend_profile', username=req.user.username) }}">
+                  <span class="p-avatar">{{ req.user.username[0]|upper }}</span>
+                  <div>
+                    <b>{{ req.user.username }}</b>
+                    <small>Awaiting response</small>
+                  </div>
+                </a>
+                <form method="post" action="{{ url_for('friends') }}">
+                  <input type="hidden" name="connection_id" value="{{ req.connection.id }}">
+                  <input type="hidden" name="action" value="cancel">
+                  <button class="btn btn-secondary" style="min-height: 44px; padding: 8px 16px;" type="submit">Cancel</button>
+                </form>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
       {% endif %}
     </div>
   </div>
 </div>
 
-<section class="reveal-on-scroll">
+<section>
   <div class="section-head">
     <h2>Connected Friends (<span class="num">{{ overview.friends|length }}</span>)</h2>
   </div>
@@ -91,14 +118,21 @@
       {% set chip_colors = ['#BBF7D0', '#BFDBFE', '#FDE68A', '#DDD6FE', '#FED7AA'] %}
       {% for f in overview.friends %}
         <div class="pastel-row" data-spotlight>
-          <div class="person">
+          <a class="person" href="{{ url_for('friend_profile', username=f.username) }}">
             <span class="p-avatar">{{ f.username[0]|upper }}</span>
             <div>
               <b>{{ f.username }}</b>
-              <small>{{ f.email }}</small>
+              <small>View profile &middot; {{ f.email }}</small>
             </div>
+          </a>
+          <div class="btn-row">
+            <a class="pastel-chip" style="background:{{ chip_colors[loop.index0 % 5] }};" href="{{ url_for('friend_profile', username=f.username) }}">View Profile &rarr;</a>
+            <form method="post" action="{{ url_for('friends') }}">
+              <input type="hidden" name="action" value="remove">
+              <input type="hidden" name="target_user_id" value="{{ f.id }}">
+              <button class="btn btn-secondary" style="min-height: 44px; padding: 8px 14px;" type="submit">Remove</button>
+            </form>
           </div>
-          <span class="pastel-chip" style="background:{{ chip_colors[loop.index0 % 5] }};">Connected Explorer</span>
         </div>
       {% endfor %}
     </div>

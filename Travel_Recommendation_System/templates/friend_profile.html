@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block title %}@{{ view.target.username }} — Travel Circle — Destinex AI{% endblock %}
+
+{% block content %}
+<div class="saas-head">
+  <div>
+    <span class="eyebrow">{{icon('users',13)}} Explorer Profile</span>
+    <h1>{{ (view.profile.full_name if view.can_view_details and view.profile and view.profile.full_name else view.target.username) }}</h1>
+    <p>
+      @{{ view.target.username }}
+      {% if view.can_view_details and view.profile and view.profile.home_city %}
+        &middot; {{ icon('pin',13) }} {{ view.profile.home_city }}
+      {% endif %}
+      &middot; Visibility: <strong>{{ view.privacy_level|capitalize }}</strong>
+      {% if not view.is_self and view.can_view_details and view.mutual_friends_count %}
+        &middot; <span class="num">{{ view.mutual_friends_count }}</span> mutual friend{{ 's' if view.mutual_friends_count != 1 else '' }}
+      {% endif %}
+    </p>
+  </div>
+  <div class="btn-row">
+    <a class="btn btn-secondary" href="{{ url_for('friends') }}">Back to Circle</a>
+    {% if view.is_self %}
+      <a class="btn btn-primary" href="{{ url_for('profile') }}">Edit Profile</a>
+    {% elif view.relationship_status == 'accepted' %}
+      <span class="badge badge-success">Connected</span>
+      <form method="post" action="{{ url_for('friends') }}">
+        <input type="hidden" name="action" value="remove">
+        <input type="hidden" name="target_user_id" value="{{ view.target.id }}">
+        <input type="hidden" name="next" value="{{ url_for('friend_profile', username=view.target.username) }}">
+        <button class="btn btn-secondary" type="submit">Remove Friend</button>
+      </form>
+    {% elif view.relationship_status == 'pending_outgoing' and view.connection %}
+      <span class="badge badge-warn">Request Sent</span>
+      <form method="post" action="{{ url_for('friends') }}">
+        <input type="hidden" name="action" value="cancel">
+        <input type="hidden" name="connection_id" value="{{ view.connection.id }}">
+        <input type="hidden" name="next" value="{{ url_for('friend_profile', username=view.target.username) }}">
+        <button class="btn btn-secondary" type="submit">Cancel Request</button>
+      </form>
+    {% elif view.relationship_status == 'pending_incoming' and view.connection %}
+      <form method="post" action="{{ url_for('friends') }}">
+        <input type="hidden" name="action" value="accept">
+        <input type="hidden" name="connection_id" value="{{ view.connection.id }}">
+        <input type="hidden" name="next" value="{{ url_for('friend_profile', username=view.target.username) }}">
+        <button class="btn btn-primary" type="submit">Accept Request</button>
+      </form>
+      <form method="post" action="{{ url_for('friends') }}">
+        <input type="hidden" name="action" value="decline">
+        <input type="hidden" name="connection_id" value="{{ view.connection.id }}">
+        <input type="hidden" name="next" value="{{ url_for('friend_profile', username=view.target.username) }}">
+        <button class="btn btn-secondary" type="submit">Decline</button>
+      </form>
+    {% else %}
+      <form method="post" action="{{ url_for('friends') }}">
+        <input type="hidden" name="action" value="send">
+        <input type="hidden" name="identifier" value="{{ view.target.username }}">
+        <input type="hidden" name="next" value="{{ url_for('friend_profile', username=view.target.username) }}">
+        <button class="btn btn-primary" type="submit">{{icon('users',16)}} Add Friend</button>
+      </form>
+    {% endif %}
+  </div>
+</div>
+
+{% if not view.can_view_details %}
+  <div class="panel" style="margin-bottom: 24px;">
+    <h2 style="margin-bottom: 8px;">Profile details are protected</h2>
+    {% if view.privacy_level == 'private' %}
+      <p class="muted" style="margin: 0;">@{{ view.target.username }} has set their profile visibility to Private.</p>
+    {% else %}
+      <p class="muted" style="margin: 0;">Connect with @{{ view.target.username }} to view their saved places, travel interests, and destination reviews.</p>
+    {% endif %}
+  </div>
+{% else %}
+  {% if view.categories %}
+    <div class="panel" style="margin-bottom: 24px;">
+      <span class="eyebrow">Travel Interests</span>
+      <div class="chip-group" style="margin-top: 10px;">
+        {% for cat in view.categories %}
+          <span class="badge badge-teal">{{ cat|capitalize }}</span>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  <section class="section-block">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">{{icon('heart',13)}} Saved Places</span>
+        <h2>Saved Destinations (<span class="num">{{ view.saved_destinations|length }}</span>)</h2>
+      </div>
+    </div>
+    {% if view.saved_destinations %}
+      <div class="grid-3">
+        {% for dest in view.saved_destinations %}
+          <a class="card card-hover" href="{{ url_for('destination_detail', dest_id=dest.id) }}">
+            <div class="card-img-wrap">
+              <img class="card-img" src="{{ dest.image_url }}" alt="{{ dest.name }}" loading="lazy">
+            </div>
+            <div class="card-body">
+              <div class="meta-row">
+                <span class="badge badge-teal">{{ dest.category|capitalize }}</span>
+                <span class="badge badge-accent num">&#9733; {{ '%.1f'|format(dest.avg_rating) }}</span>
+              </div>
+              <h3 class="card-title">{{ dest.name }}</h3>
+              <p class="card-sub">{{ dest.state }}</p>
+            </div>
+          </a>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="panel"><p class="muted" style="margin: 0;">No saved destinations yet.</p></div>
+    {% endif %}
+  </section>
+
+  <section class="section-block">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">{{icon('star',13)}} Field Notes</span>
+        <h2>Recent Reviews (<span class="num">{{ view.reviews|length }}</span>)</h2>
+      </div>
+    </div>
+    {% if view.reviews %}
+      <div class="pastel-rows">
+        {% for item in view.reviews %}
+          <div class="pastel-row">
+            <div>
+              <b>{{ item.review.title or (item.destination.name if item.destination else 'Review') }}</b>
+              <small>{{ item.review.rating_value }}/5 &middot; {{ item.review.comment }}</small>
+            </div>
+            {% if item.destination %}
+              <a class="pastel-chip" href="{{ url_for('destination_detail', dest_id=item.destination.id) }}">{{ item.destination.name }} &rarr;</a>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="panel"><p class="muted" style="margin: 0;">No reviews shared yet.</p></div>
+    {% endif %}
+  </section>
+{% endif %}
+{% endblock %}

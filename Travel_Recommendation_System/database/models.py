@@ -299,3 +299,36 @@ class TransitRoute(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
     origin_destination: Mapped["Destination"] = relationship(back_populates="transit_routes")
+
+
+class UserSavedDestination(Base):
+    __tablename__ = "user_saved_destinations"
+    __table_args__ = (UniqueConstraint("user_id", "destination_id", name="uq_user_saved_destination"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    destination_id: Mapped[int] = mapped_column(
+        ForeignKey("destinations.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class AppSession(Base):
+    __tablename__ = "app_sessions"
+
+    sid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    data: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalysisMetadata(Base):
+    __tablename__ = "analysis_metadata"
+
+    analysis_id: Mapped[int] = mapped_column(
+        ForeignKey("image_analysis.id", ondelete="CASCADE"), primary_key=True
+    )
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
